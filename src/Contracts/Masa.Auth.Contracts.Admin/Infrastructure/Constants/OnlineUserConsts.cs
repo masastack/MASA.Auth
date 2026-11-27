@@ -16,6 +16,11 @@ public static class OnlineUserConsts
     /// <summary>IS4 内置 grant 类型：refresh_token（客户端会话的事实源）</summary>
     public const string RefreshTokenType = "refresh_token";
 
+    // Server-generated sid namespace, distinct from IS4's random browser session ids.
+    public const string AppSessionPrefix = "app:";
+    public const string DeviceDescriptionPrefix = "masa-device:";
+    public static bool IsAppSession(string? sid) => sid?.StartsWith(AppSessionPrefix, StringComparison.Ordinal) == true;
+
     /// <summary>IS4 内置 grant 类型：user_consent（用户"记住授权"记录）。
     /// 踢人只终止会话，不撤销授权同意，因此"踢全部"的过滤要排除这一类</summary>
     public const string UserConsentType = "user_consent";
@@ -31,8 +36,9 @@ public static class OnlineUserConsts
     /// 三者必须一致——水位线若比 Cookie 先过期，被踢的 Cookie 会重新生效</summary>
     public const int SsoCookieMaxLifetimeDays = 30;
 
-    /// <summary>门户会话行 Expiration：取 Cookie 最长寿命；
-    /// 展示正确性由在线阈值过滤保证，TTL 仅是行卫生兜底</summary>
+    /// <summary>门户会话行 Expiration：取 Cookie 最长寿命。
+    /// 会话 Cookie 随浏览器关闭失效时服务器感知不到，行会留到 TTL 到期（或登出 / 踢人删行），
+    /// 期间在 Admin 列表里表现为"仍有存活会话"、可被踢</summary>
     public const int PortalSessionLifetimeDays = SsoCookieMaxLifetimeDays;
 
     /// <summary>Admin → SSO 踢人通知 Stream（传输用途，非存储）</summary>
@@ -56,28 +62,22 @@ public static class OnlineUserConsts
 
     public static string KickedAtSessionKey(string sessionId) => $"{KickedAtKeyPrefix}sid:{sessionId}";
 
+    // Length prefixes make the tuple unambiguous even for custom client ids containing ':'.
+    public static string RevokedClientSessionKey(string sub, string sid, string clientId)
+        => $"{KickedAtKeyPrefix}client:{sub.Length}:{sub}:{sid.Length}:{sid}:{clientId}";
+
     /// <summary>踢人消息已处理标记前缀（幂等去重，值 = Stream EntryId）</summary>
     public const string KickProcessedKeyPrefix = "online:kick-done:";
 
     /// <summary>水位线键 TTL：取 Cookie 最长寿命，保证水位线不会早于被踢的 Cookie 过期</summary>
     public const int KickedAtKeyTtlDays = SsoCookieMaxLifetimeDays;
 
-    /// <summary>在线阈值默认值（分钟）。语义：会话最近**续期**时刻距今超过该阈值视为离线。
-    /// 120 = 2 × IS4 Client 默认的 AccessTokenLifetime（3600s）。AccessTokenLifetime 是逐客户端配置的，
-    /// 客户端调大后需通过配置 OnlineUser:OnlineThresholdMinutes 同步调整阈值。
-    ///
-    /// "最近续期时刻"的来源是 refresh_token 已消费旧行的 ConsumedTime（每次轮换写一次）。
-    /// 注意它不是"最近操作时刻"：误差上界约等于客户端的 AccessTokenLifetime。
-    /// 两类行没有续期信号，只能退化为登录时刻：
-    /// - 客户端配置 RefreshTokenUsage=ReUse（不轮换，不产生 ConsumedTime）；
-    /// - 门户行（sso_session）的 CreationTime 只在登录时写一次，不随门户活动刷新。
-    /// 详见 online-user-kick_plan.md 的已知限制。</summary>
-    public const int DefaultOnlineThresholdMinutes = 120;
-
     /// <summary>渠道：浏览器（code 流，PersistedGrant.SessionId 非空）</summary>
     public const string ChannelWeb = "Web";
 
-    /// <summary>渠道：App（token-only 流：password/phone_code/email_code/ldap/third_party 等，SessionId 为空）。
+    /// <summary>渠道：App（token-only 流：password/phone_code/email_code/ldap/third_party 等，SessionId 由服务端分配、
+    /// 以 <see cref="AppSessionPrefix"/> 开头；分配 sid 之前的历史行 SessionId 为空）。同一用户在同一客户端上单活：
+    /// 新登录会删掉上一次登录的整条续期链（RefreshTokenGrantFilters.StaleAppSessions）。
     /// client_credentials 没有用户且 IS4 不为它签发 refresh_token，不会出现在在线列表里</summary>
     public const string ChannelApp = "App";
 }

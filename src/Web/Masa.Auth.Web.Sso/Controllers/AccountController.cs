@@ -94,6 +94,7 @@ public class AccountController : Controller
                 isuser.AdditionalClaims.Add(new Claim(IdentityClaimConsts.EMAIL, user.Email ?? ""));
 
                 //us sign in
+                await Masa.Auth.Web.Sso.Infrastructure.OnlineUser.LoginRevocation.BindLoginGenerationAsync(HttpContext, isuser);
                 await HttpContext.SignInAsync(isuser, props);
 
                 await _events.RaiseAsync(new UserLoginSuccessEvent(user.Name, user.Id.ToString(), user.DisplayName, clientId: context?.Client.ClientId));

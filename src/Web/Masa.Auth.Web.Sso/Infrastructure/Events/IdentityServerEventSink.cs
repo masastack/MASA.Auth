@@ -10,29 +10,27 @@ namespace Masa.Auth.Web.Sso.Infrastructure.Events;
 /// sso-session:，见 OnlineUserConsts），作为"直登门户 / 未开
 /// offline_access 客户端"用户在 Admin 在线列表的可见性来源。
 /// IS4 的 StoreAsync 天然按 Key upsert，重复触发（如同 sid 重认证）不会主键冲突。
-/// ROPC 等 token-only 登录没有浏览器会话（sid 为空），不写门户行——它们的在线状态
+/// ROPC 等 token-only 登录没有浏览器会话（sid 为空），不写门户行——它们的会话
 /// 由 refresh_token 行承载。
 /// 门户行的删除：主动登出在 AccountController.Logout 里按 sid 精确删除；踢人由 Admin 直接删行；
 /// 其他登出路径（如 front-channel）留下的行由 Expiration + TokenCleanup 兜底清理。
 /// </summary>
 public class IdentityServerEventSink : IEventSink
 {
-    // PersistedGrant.ClientId 列非空，而门户行不对应任何真实客户端，所以填占位值；
-    // Admin 侧靠 Type（sso_session）识别门户行，不依赖这个值
-    const string PortalClientId = "sso-portal";
-
     readonly ILogger<IdentityServerEventSink> _logger;
     readonly IUserSession _userSession;
     readonly IPersistedGrantStore _persistedGrantStore;
+    readonly IHttpContextAccessor? _http;
 
     public IdentityServerEventSink(
         ILogger<IdentityServerEventSink> logger,
         IUserSession userSession,
-        IPersistedGrantStore persistedGrantStore)
+        IPersistedGrantStore persistedGrantStore, IHttpContextAccessor? http = null)
     {
         _logger = logger;
         _userSession = userSession;
         _persistedGrantStore = persistedGrantStore;
+        _http = http;
     }
 
     public async Task PersistAsync(Event evt)
@@ -45,7 +43,7 @@ public class IdentityServerEventSink : IEventSink
                 evt.Id,
                 evt);
 
-            if (evt.Id == EventIds.UserLoginSuccess && evt is UserLoginSuccessEvent login)
+            if (evt.Id == EventIds.UserLoginSuccess && evt is UserLoginSuccessEvent { Endpoint: "UI" } login)
             {
                 try
                 {
@@ -58,12 +56,16 @@ public class IdentityServerEventSink : IEventSink
                             Key = $"{OnlineUserConsts.PortalSessionKeyPrefix}{login.SubjectId}:{sessionId}",
                             Type = OnlineUserConsts.PortalSessionType,
                             SubjectId = login.SubjectId,
-                            ClientId = PortalClientId,
+                            // ClientId 列非空，而门户行没有"客户端"：这里填行类型本身，而不是另造一个名字。
+                            // 它不会和任何真实 ClientId 撞名（按 ClientId 清理 grant 时不会误伤门户行）；
+                            // 识别门户行一律看 Type，不要读这一列
+                            ClientId = OnlineUserConsts.PortalSessionType,
                             SessionId = sessionId,
                             CreationTime = now,
+                            Description = OnlineUser.LoginDevice.Description(_http?.HttpContext?.Request.Headers.UserAgent.ToString()),
                             // 服务器无法感知浏览器会话 Cookie 的实际生命周期（记住我 30 天 /
                             // 会话 Cookie 随浏览器关闭失效），统一按最长寿命给 TTL；
-                            // 在线展示由 Admin 侧的活跃阈值过滤保证
+                            // 关闭浏览器未登出的行会留到 TTL 到期，期间在 Admin 列表里表现为"仍有存活会话"（可被踢）
                             Expiration = now.AddDays(OnlineUserConsts.PortalSessionLifetimeDays),
                             // Data 列非空；门户行没有需要持久化的负载
                             Data = "{}"

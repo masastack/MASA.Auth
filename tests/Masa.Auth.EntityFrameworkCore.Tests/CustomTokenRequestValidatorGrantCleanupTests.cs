@@ -10,6 +10,7 @@ using IdentityServer4.EntityFramework.DbContexts;
 using IdentityServer4.EntityFramework.Options;
 using IdentityServer4.Models;
 using IdentityServer4.Validation;
+using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Web.Sso.Infrastructure.Validations;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -26,6 +27,7 @@ namespace Masa.Auth.EntityFrameworkCore.Tests;
 /// IS4 <see cref="PersistedGrantDbContext"/>（SQLite）执行：
 /// - 新登录（password 等）：单活 App 会话——清掉同 (SubjectId, ClientId) 上次登录的整条 App 续期链；
 /// - refresh：修剪同一续期链里更早的已消费行，保留存活行。
+/// 另有 refresh 请求的 sid 回填（<c>BackfillSessionIdOnRefresh</c>）：不碰库，直接断言请求对象上的 SessionId。
 ///
 /// 为什么必须跑真实上下文：此前单活清理写的是 <c>Set&lt;PersistedGrant&gt;()</c>，在 SSO 里裸写
 /// <c>PersistedGrant</c> 会绑到 Masa 包全局命名空间里的同名实体（它只映射在 Admin 的 AuthDbContext），
@@ -90,11 +92,11 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     };
 
     /// <summary>refresh 请求：IS4 在调用自定义验证器前已赋值 RefreshToken / Subject（反编译 4.1.2 确认）。
-    /// 链键取自 refresh token 的 AccessToken（sub / sid claim），与落库行的列同源；App 链没有 sid claim</summary>
+    /// 链键取自 refresh token 的 AccessToken（sub / sid claim），与落库行的列同源；存量 App 链没有 sid claim</summary>
     static ValidatedTokenRequest RefreshRequest(string subjectId, string clientId, string? sessionId,
         TokenUsage usage = TokenUsage.OneTimeOnly)
     {
-        var claims = new List<Claim> { new("sub", subjectId) };
+        var claims = new List<Claim> { new("sub", subjectId), new("masa_login_generation", "0") };
         if (sessionId != null)
         {
             claims.Add(new Claim("sid", sessionId));
@@ -117,7 +119,8 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
         };
     }
 
-    /// <summary>新登录请求：subject 已由 grant 验证器赋值；SessionId 仅 authorization_code 分支才有值。
+    /// <summary>新登录请求：subject 已由 grant 验证器赋值；SessionId 仅 authorization_code / device_code 分支才有值，
+    /// token-only 登录的 app: sid 由自定义验证器分配。</summary>
     /// <paramref name="requestedOffline"/> = 本次请求是否申请了 offline_access（scope 校验阶段写入
     /// <c>ValidatedResources.Resources.OfflineAccess</c>，null 表示该字段没被赋值）；
     /// 客户端本身默认 <c>AllowOfflineAccess=true</c>（与 AddClientDto 的默认一致）——"被允许"不等于"本次申请了"</summary>
@@ -126,17 +129,28 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     {
         GrantType = grantType,
         Client = NewClient(clientId, offline: clientAllowsOffline),
-        Subject = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", subjectId) })),
+        Subject = new ClaimsPrincipal(new ClaimsIdentity(grantType == "authorization_code"
+            ? new[] { new Claim("sub", subjectId), new Claim("masa_login_generation", "0") }
+            : new[] { new Claim("sub", subjectId) })),
         SessionId = sessionId,
         ValidatedResources = requestedOffline is null
             ? null!
             : new ResourceValidationResult(new Resources { OfflineAccess = requestedOffline.Value })
     };
 
+    sealed class ActiveSessions : Masa.Auth.Web.Sso.Infrastructure.OnlineUser.IKickWatermarkReader
+    {
+        public string? Generation { get; set; }
+        public string? RevokedSid { get; set; }
+        public Task<string?> GetGenerationAsync(string sub) => Task.FromResult(Generation);
+        public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => Task.FromResult((sub, sid, clientId) == ("subject", "revoked-sid", "web"));
+        public Task<long?> GetKickedAtMsAsync(string? sid, string? sub) => Task.FromResult<long?>(sid != null && sid == RevokedSid ? 100_999 : null);
+    }
+
     async Task<Dictionary<string, object>> ValidateAsync(ValidatedTokenRequest request, PersistedGrantDbContext? context = null)
     {
         var validator = new CustomTokenRequestValidator(
-            context ?? _context, NullLogger<CustomTokenRequestValidator>.Instance);
+            context ?? _context, NullLogger<CustomTokenRequestValidator>.Instance, new ActiveSessions());
         var validationContext = new CustomTokenRequestValidationContext
         {
             Result = new TokenRequestValidationResult(request)
@@ -146,6 +160,52 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
 
         Assert.False(validationContext.Result.IsError);
         return validationContext.Result.CustomResponse;
+    }
+
+    [Fact]
+    public async Task RotationAlreadyValidatedBeforeKick_LateReplacementCannotRefresh_AndFreshLoginCan()
+    {
+        var state = new ActiveSessions();
+        var validator = new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
+        async Task<bool> Allowed(ValidatedTokenRequest request)
+        {
+            var ctx = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
+            await validator.ValidateAsync(ctx);
+            return !ctx.Result.IsError;
+        }
+        ValidatedTokenRequest Rotation(string sid, string? version)
+        {
+            var r = RefreshRequest("subject", "mobile", sid);
+            var claims = r.RefreshToken.AccessToken.Claims.Where(c => c.Type != "masa_login_generation").ToList();
+            claims.Add(new Claim("auth_time", "100"));
+            if (version != null) claims.Add(new Claim("masa_login_generation", version));
+            r.RefreshToken.AccessToken.Claims = claims;
+            return r;
+        }
+
+        var first = LoginRequest("password", "subject", "mobile");
+        Assert.True(await Allowed(first));
+        var initial = first.Subject.FindFirst("masa_login_generation")!.Value;
+        Assert.True(await Allowed(Rotation(first.SessionId, initial))); // validation before deletion
+        state.RevokedSid = first.SessionId;
+        Assert.False(await Allowed(Rotation(first.SessionId, initial))); // replacement issued after deletion
+        Assert.True(await Allowed(Rotation("app:second-phone", initial)));
+        state.Generation = "replacement"; // global kick while the second phone is rotating
+        Assert.False(await Allowed(Rotation("app:second-phone", initial)));
+        Assert.False(await Allowed(Rotation("app:legacy", null)));
+        var fresh = LoginRequest("password", "subject", "mobile");
+        Assert.True(await Allowed(fresh));
+        Assert.True(await Allowed(Rotation(fresh.SessionId, fresh.Subject.FindFirst("masa_login_generation")!.Value)));
+    }
+
+    [Fact]
+    public async Task RefreshValidatedBeforeKick_RejectsBeforeIssuance()
+    {
+        var request = RefreshRequest("subject", "web", "revoked-sid");
+        var context = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
+        await new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, new ActiveSessions()).ValidateAsync(context);
+        Assert.True(context.Result.IsError);
+        Assert.Equal("invalid_grant", context.Result.Error);
     }
 
     /// <summary>一组固定的"不该被动"的邻居行 + 目标链上的几种行，覆盖 Type / 用户 / 客户端 / 会话各维度</summary>
@@ -163,7 +223,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
         // 邻居：其他 Type（即便 ConsumedTime 有值也不动）
         Row("consent", "sub-1", "app", null, consumed: true, type: "user_consent"),
         Row("auth-code", "sub-1", "app", null, consumed: true, type: "authorization_code"),
-        Row("portal", "sub-1", "sso-portal", null, consumed: false, type: "sso_session"),
+        Row("portal", "sub-1", "sso_session", null, consumed: false, type: "sso_session"),
     };
 
     #endregion
@@ -244,24 +304,99 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
 
     #endregion
 
-    #region 新登录：单活 App 会话（原先因实体类型绑错从未生效）
+    #region refresh：回填 sid（IS4 的 refresh 分支不给 ValidatedRequest.SessionId 赋值，续期签出的令牌会丢 sid）
 
     [Fact]
-    public async Task PasswordLogin_RevokesAllPreviousAppRowsOfSubjectAndClient()
+    public async Task Refresh_WebChain_BackfillsSessionIdFromTheRefreshToken()
     {
-        await SeedAsync(SeedRowsAroundAppChain());
+        var request = RefreshRequest("sub-1", "web", sessionId: "sid-1");
+        Assert.Null(request.SessionId); // IS4 refresh 分支的原始状态：不赋值
 
-        await ValidateAsync(LoginRequest("password", "sub-1", "app"));
+        await ValidateAsync(request);
 
-        // 同 (sub-1, app) 的 App 链整条（存活 + 已消费）都被清掉；Web 链 / 其他客户端 / 其他用户 / 其他 Type 不动
-        Assert.Equal(
-            Keys("web-consumed", "web-alive", "other-client-consumed", "other-sub-consumed",
-                "consent", "auth-code", "portal"),
-            await RemainingKeysAsync());
+        Assert.Equal("sid-1", request.SessionId);
+    }
+
+    [Fact]
+    public async Task Refresh_AppChain_DoesNotBackfillSessionId()
+    {
+        // App 渠道（纯 token 登录）的 refresh token 没有 sid：保持"无 sid"，不能被回填成空串或别的值
+        var request = RefreshRequest("sub-1", "app", sessionId: null);
+
+        await ValidateAsync(request);
+
+        Assert.Null(request.SessionId);
     }
 
     [Theory]
-    [InlineData("urn:ietf:params:oauth:grant-type:token-exchange", null, true, true)] // 管理员模拟（RFC 8693 token-exchange，旧的 impersonation 扩展授权已在 #1499 删除）：不能杀被模拟者的真实会话
+    [InlineData("password")]
+    [InlineData("urn:ietf:params:oauth:grant-type:token-exchange")]
+    public async Task NonRefreshGrant_DoesNotBackfillSessionId(string grantType)
+    {
+        // 回填只认 refresh_token 授权类型。真实管线里非 refresh 请求不会带 RefreshToken，这里特意挂一个带 sid 的，
+        // 让"授权类型守卫"成为唯一能挡住回填的条件
+        var request = RefreshRequest("sub-1", "web", sessionId: "sid-1");
+        request.GrantType = grantType;
+
+        await ValidateAsync(request);
+
+        Assert.Null(request.SessionId);
+    }
+
+    [Fact]
+    public async Task Refresh_WithSessionIdAlreadySet_DoesNotOverwriteIt()
+    {
+        // 将来 IS4 若自己给 refresh 请求赋了 SessionId，回填不能覆盖它
+        var request = RefreshRequest("sub-1", "web", sessionId: "sid-from-refresh-token");
+        request.SessionId = "sid-already-on-request";
+
+        await ValidateAsync(request);
+
+        Assert.Equal("sid-already-on-request", request.SessionId);
+    }
+
+    #endregion
+
+    #region 新登录：单活 App 会话（后登录顶掉先登录）
+
+    static string AppSid() => OnlineUserConsts.AppSessionPrefix + Guid.NewGuid().ToString("N");
+
+    /// <summary>目标链 (sub-1, app) 上"带 app: sid 的上一次登录"（1 存活 + 1 已消费）。
+    /// 与 <see cref="SeedRowsAroundAppChain"/> 里 sid 为空的存量行一起构成要被新登录清掉的整条链。</summary>
+    GrantEntity[] PreviousAppLoginRows() => new[]
+    {
+        Row("app-previous-consumed", "sub-1", "app", AppSid(), consumed: true),
+        Row("app-previous-alive", "sub-1", "app", AppSid(), consumed: false),
+    };
+
+    /// <summary>带 app: sid、但**不属于**目标 (sub-1, app) 的邻居：其他客户端 / 其他用户 / 非 refresh_token 类型</summary>
+    GrantEntity[] AppSidNeighbourRows() => new[]
+    {
+        Row("other-client-app-alive", "sub-1", "other-app", AppSid(), consumed: false),
+        Row("other-sub-app-alive", "sub-2", "app", AppSid(), consumed: false),
+        Row("reference-app", "sub-1", "app", AppSid(), consumed: false, type: "reference_token"),
+    };
+
+    /// <summary>新登录后必须原样保留的全部行：目标链之外的每一个维度都各有一行守着</summary>
+    static List<string> SurvivorsOfNewLogin() => Keys(
+        "web-consumed", "web-alive", "other-client-consumed", "other-sub-consumed", "consent", "auth-code", "portal",
+        "other-client-app-alive", "other-sub-app-alive", "reference-app");
+
+    [Fact]
+    public async Task PasswordLogin_RemovesEveryPreviousAppLoginOfTheSameUserAndClient()
+    {
+        await SeedAsync(SeedRowsAroundAppChain().Concat(PreviousAppLoginRows()).Concat(AppSidNeighbourRows()).ToArray());
+
+        var login = LoginRequest("password", "sub-1", "app");
+        await ValidateAsync(login);
+
+        Assert.StartsWith(OnlineUserConsts.AppSessionPrefix, login.SessionId);
+        // 存量（sid 为空）与带 app: sid 的上一次登录都清掉；本次登录的行此刻还没写入，不会误删
+        Assert.Equal(SurvivorsOfNewLogin(), await RemainingKeysAsync());
+    }
+
+    [Theory]
+    [InlineData("urn:ietf:params:oauth:grant-type:token-exchange", null, true, true)] // 管理员模拟（RFC 8693 token-exchange）：不能杀被模拟者的真实会话
     [InlineData("password", null, false, true)]             // 客户端允许 offline_access，但本次没申请：不会签发新 refresh_token，不能清旧会话
     [InlineData("password", null, null, true)]              // scope 校验结果缺失：按"未申请"处理
     [InlineData("password", null, false, false)]            // 客户端不允许 offline_access：同样不会产生会话行
@@ -269,14 +404,25 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     public async Task Login_ExcludedCases_DoNotRevokeAnything(
         string grantType, string? sessionId, bool? requestedOffline, bool clientAllowsOffline)
     {
-        await SeedAsync(SeedRowsAroundAppChain());
+        await SeedAsync(SeedRowsAroundAppChain().Concat(PreviousAppLoginRows()).Concat(AppSidNeighbourRows()).ToArray());
 
+        var before = await RemainingKeysAsync();
+        Assert.Contains(before, key => key.StartsWith("app-previous")); // 被删对象确实在库里，断言不是假通过
         await ValidateAsync(LoginRequest(grantType, "sub-1", "app", sessionId, requestedOffline, clientAllowsOffline));
 
-        Assert.Equal(
-            Keys("app-consumed-1", "app-consumed-2", "app-alive", "web-consumed", "web-alive",
-                "other-client-consumed", "other-sub-consumed", "consent", "auth-code", "portal"),
-            await RemainingKeysAsync());
+        Assert.Equal(before, await RemainingKeysAsync());
+    }
+
+    [Fact]
+    public async Task Refresh_DoesNotTriggerSingleActiveCleanup()
+    {
+        // 续期只修剪自己链上的已消费行（ConsumedInChain），不能顶掉同一用户同一客户端的其他 App 登录
+        await SeedAsync(PreviousAppLoginRows());
+
+        var request = RefreshRequest("sub-1", "app", AppSid());
+        await ValidateAsync(request);
+
+        Assert.Equal(Keys("app-previous-alive", "app-previous-consumed"), await RemainingKeysAsync());
     }
 
     #endregion

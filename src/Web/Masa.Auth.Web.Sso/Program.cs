@@ -162,6 +162,7 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
     .AddResourceOwnerValidator<ResourceOwnerPasswordValidator>()
     .AddProfileService<UserProfileService>()
     .AddCustomTokenRequestValidator<CustomTokenRequestValidator>()
+    .AddAuthorizeInteractionResponseGenerator<Masa.Auth.Web.Sso.Infrastructure.OnlineUser.ClientSessionInteraction>()
     .AddExtensionGrantValidator<PhoneCodeGrantValidator>()
     .AddExtensionGrantValidator<EmailCodeGrantValidator>()
     .AddExtensionGrantValidator<LocalPhoneNumberGrantValidator>()
@@ -177,6 +178,7 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
 
 // IdentityModel 8.x 会把 JSON claim（如 act）写成嵌套数组，须在 token 生成后修正
 builder.Services.Replace(ServiceDescriptor.Transient<ITokenCreationService, JsonClaimTokenCreationService>());
+builder.Services.Replace(ServiceDescriptor.Transient<IRefreshTokenService, Masa.Auth.Web.Sso.Infrastructure.OnlineUser.DeviceLabelRefreshTokenService>());
 
 if (builder.Environment.IsDevelopment())
 {

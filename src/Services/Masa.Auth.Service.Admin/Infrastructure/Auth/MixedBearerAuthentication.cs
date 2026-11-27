@@ -5,6 +5,9 @@ using Duende.AspNetCore.Authentication.OAuth2Introspection;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Caching.Hybrid;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using StackExchange.Redis;
 
 namespace Masa.Auth.Service.Admin.Infrastructure.Auth;
 
@@ -90,7 +93,7 @@ internal static class TokenSchemeSelector
 }
 
 /// <summary>
-/// 混合 Bearer 校验注册（Admin 是参考实现，其他 Masa 服务可整体拷贝本文件与接线三行）。
+/// 混合 Bearer 校验注册（Admin 是参考实现；其他 Masa 服务的拷贝清单与宿主前提见 plan 文档 §8 与 §9.7）。
 ///
 /// 背景：踢人（删 auth.PersistedGrant 行）对 JWT 客户端在 AT 过期前不生效（本地验签不问 SSO）；
 /// 把高安全客户端配成 AccessTokenType=Reference 后其 AT 是 opaque 句柄，资源端必须走
@@ -101,8 +104,13 @@ internal static class TokenSchemeSelector
 /// - "introspection"：Duende OAuth2Introspection 调 SSO /connect/introspect；
 /// - "Bearer"（默认）：PolicyScheme 按 Authorization 头令牌形状转发。
 ///
-/// introspection 的 ClientId/Secret 未配置时只注册 jwt + 静默转发，行为与引入本文件之前**完全一致**——
+/// introspection 的 ClientId/Secret 未配置时只注册 jwt + 静默转发，Reference 客户端相关的行为与引入本文件之前**完全一致**——
 /// 其他服务接入时可以先合代码、后配密钥，配置生效即切换（仅影响 Reference 客户端）。
+///
+/// 例外是 jwt scheme 上追加的踢人水位线每请求校验（<c>KickWatermarkValidator</c>），它不依赖 introspection 配置、随代码即生效：
+/// 要求宿主已注册 <c>IConnectionMultiplexer</c>（与 Admin 写水位线的同一 Redis），并设置 <c>MapInboundClaims=false</c>
+/// 让 <c>sub</c> / <c>sid</c> / <c>auth_time</c> 保持原名。该检查对 introspection 路径不生效，
+/// Reference 客户端的踢人由 SSO 的 introspection 钩子保证。
 /// </summary>
 public static class MixedBearerAuthenticationExtensions
 {
@@ -128,7 +136,41 @@ public static class MixedBearerAuthenticationExtensions
         var introspectionClientSecret = configuration[IntrospectionClientSecretConfigKey];
         var cacheSeconds = configuration.GetValue(IntrospectionCacheSecondsConfigKey, 0);
 
-        builder.AddJwtBearer(AuthSchemes.Jwt, configureJwt);
+        // jwt 本地验签原样保留调用方配置，再在其上追加踢人水位线检查（资源侧"每请求校验"）。
+        // 注意：必须包装在 AddJwtBearer 的 options 委托里做（此时 Events 已是最终实例），不能在 configureJwt 里由调用方自设，
+        // 否则其他服务拷贝接入时会漏掉这一段。
+        builder.AddJwtBearer(AuthSchemes.Jwt, options =>
+        {
+            configureJwt(options);
+
+            // 包装保留调用方可能已设置的 OnTokenValidated
+            var original = options.Events?.OnTokenValidated;
+            options.Events ??= new JwtBearerEvents();
+            options.Events.OnTokenValidated = async context =>
+            {
+                if (original != null)
+                {
+                    await original(context);
+                }
+
+                if (context.Principal == null)
+                {
+                    return;
+                }
+
+                // 宿主必须注册 IConnectionMultiplexer 与日志：缺失是配置错误，应在第一次校验就暴露，
+                // 而不是静默跳过检查（那样踢人在该宿主上会悄悄失效）。fail-open 只用于读取失败/超时，见 KickWatermarkValidator
+                var services = context.HttpContext.RequestServices;
+                var (sub, sid, authTimeSeconds) = KickWatermarkValidator.ReadKickClaims(context.Principal);
+                if (await KickWatermarkValidator.IsKickedAsync(
+                        services.GetRequiredService<IConnectionMultiplexer>(), sid, sub, authTimeSeconds,
+                         services.GetRequiredService<ILogger<KickWatermarkLog>>(), context.Principal.FindFirst("client_id")?.Value,
+                         context.Principal.FindFirst(Masa.Auth.Contracts.Admin.Infrastructure.Constants.KickWatermark.GenerationClaim)?.Value))
+                {
+                    context.Fail("The session has been revoked by an administrator");
+                }
+            };
+        });
 
         if (string.IsNullOrWhiteSpace(introspectionClientId) || string.IsNullOrWhiteSpace(introspectionClientSecret))
         {

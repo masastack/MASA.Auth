@@ -23,16 +23,18 @@ namespace Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 public static class RefreshTokenGrantFilters
 {
     /// <summary>
-    /// 同一用户在同一 App 客户端上的全部 refresh_token 行（存活与已消费都算）：
-    /// <c>SessionId == null</c> 即 token-only 登录（App 渠道），Web（code 流，SessionId 非空）与
+    /// 同一用户在同一 App 客户端上的全部 refresh_token 行（存活与已消费都算），即 token-only 登录（App 渠道）：
+    /// <c>SessionId</c> 以 <see cref="OnlineUserConsts.AppSessionPrefix"/> 开头（服务端分配的 App 会话 id），
+    /// 或为 null（分配 sid 之前的历史登录）。Web（code 流，sid 为 IS4 随机值）、
     /// sso_session 门户行、user_consent 等其他 Type 都不在结果里。
+    /// 调用时机在本次登录的新行写入之前，所以不会删到正在签发的这一条。
     /// </summary>
     public static IQueryable<GrantEntity> StaleAppSessions(
         IQueryable<GrantEntity> query, string subjectId, string clientId)
         => query.Where(g => g.SubjectId == subjectId
                             && g.ClientId == clientId
                             && g.Type == OnlineUserConsts.RefreshTokenType
-                            && g.SessionId == null);
+                            && (g.SessionId == null || g.SessionId.StartsWith(OnlineUserConsts.AppSessionPrefix)));
 
     /// <summary>
     /// 同一续期链（SubjectId + ClientId + SessionId）上的已消费 refresh_token 行。
@@ -43,10 +45,11 @@ public static class RefreshTokenGrantFilters
     ///
     /// 触发时机：refresh_token 请求。此时当前行还没被标记已消费（IS4 在签发时才写），库里的已消费行都是
     /// 更早的历史——全部删除后，本次轮换结束时链上只剩"新插入的存活行 + 刚被标记已消费的当前行"，
-    /// Admin 在线判定依赖的"最近续期时刻"（已消费行的 <c>ConsumedTime</c>）不丢。
+    /// Admin 列表展示的"最近续期时刻"（已消费行的 <c>ConsumedTime</c>）不丢。
     ///
-    /// 链的定义与 Admin 列表分组一致：<paramref name="sessionId"/> 为 null 是 App 链（token-only 登录），
-    /// 按 IS NULL 精确匹配；否则是 Web 链（按 sid）。两者不能混，null 不是"不过滤"。
+    /// 链的定义与 Admin 列表分组一致（SubjectId + ClientId + SessionId）：<paramref name="sessionId"/> 为 null
+    /// 只对应分配 sid 之前的历史 App 登录，按 IS NULL 精确匹配；否则按 sid（Web 的浏览器 sid 或 App 的
+    /// app: sid）。两者不能混，null 不是"不过滤"。
     /// 只匹配 <c>Type == refresh_token</c> 且 <c>ConsumedTime != null</c>：存活行、其他 Type、
     /// 其他用户 / 客户端 / 会话的行都不会被选中。
     /// </summary>

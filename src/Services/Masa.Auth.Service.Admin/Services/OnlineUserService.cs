@@ -10,7 +10,8 @@ namespace Masa.Auth.Service.Admin.Services;
 /// 在线用户与踢人（IS4 grant-first 设计）。
 /// 会话事实源 = auth.PersistedGrant 表：客户端会话 = 未过期且未消费的 refresh_token 行；
 /// 门户会话 = SSO 自写的 sso_session 行（见 OnlineUserConsts）。
-/// "最近活跃"取组内 MAX(COALESCE(ConsumedTime, CreationTime))——IS4 轮换续期复用同一个
+/// 列表 = 仍有存活会话的用户，不判定"在线/离线"（续期时间只是近似信号，硬判状态会误导），
+/// 只按"最近续期"=组内 MAX(COALESCE(ConsumedTime, CreationTime)) 倒序——IS4 轮换续期复用同一个
 /// RefreshToken 对象、沿用原 CreationTime 落库，因此 CreationTime 恒等于登录时刻，
 /// 真正的续期时间写在已消费旧行的 ConsumedTime 上（详见 BuildOnlineUsersAsync）。
 /// 踢人 = 直接删行 + 水位线 + Stream 通知 SSO 发 backchannel。
@@ -42,20 +43,9 @@ public class OnlineUserService : ServiceBase
         [FromServices] IEventBus eventBus,
         [FromServices] AuthDbContext dbContext,
         [FromServices] OidcDbContext oidcDbContext,
-        [FromServices] IMasaConfiguration masaConfiguration,
-        [FromServices] ILogger<OnlineUserService> logger,
         GetOnlineUsersDto input)
     {
-        var thresholdMinutes = masaConfiguration.ConfigurationApi.GetDefault()
-            .GetValue("OnlineUser:OnlineThresholdMinutes", OnlineUserConsts.DefaultOnlineThresholdMinutes);
-
-        // 渠道过滤作用在会话行上（而不是事后筛用户）：返回的 Sessions / SessionCount / IsOnline 都只按该渠道计算，
-        // 避免 Channel=App 的结果里仍混着该用户的 Web 会话。非法值视为不过滤
-        var channel = input.Channel is OnlineUserConsts.ChannelWeb or OnlineUserConsts.ChannelApp ? input.Channel : null;
-
-        var users = await BuildOnlineUsersAsync(dbContext, OidcAsDbContext(oidcDbContext), eventBus,
-            DateTime.UtcNow, TimeSpan.FromMinutes(thresholdMinutes), channelFilter: channel, onlyOnline: input.OnlyOnline,
-            logger: logger);
+        var users = await BuildOnlineUsersAsync(dbContext, OidcAsDbContext(oidcDbContext), eventBus, DateTime.UtcNow);
 
         if (!string.IsNullOrWhiteSpace(input.Search))
         {
@@ -80,16 +70,11 @@ public class OnlineUserService : ServiceBase
         [FromServices] IEventBus eventBus,
         [FromServices] AuthDbContext dbContext,
         [FromServices] OidcDbContext oidcDbContext,
-        [FromServices] IMasaConfiguration masaConfiguration,
-        [FromServices] ILogger<OnlineUserService> logger,
         string subjectId)
     {
-        var thresholdMinutes = masaConfiguration.ConfigurationApi.GetDefault()
-            .GetValue("OnlineUser:OnlineThresholdMinutes", OnlineUserConsts.DefaultOnlineThresholdMinutes);
-
-        // 会话明细接口始终返回该用户的全部渠道会话（含已超阈值、IsOnline=false 的），便于排查与精确踢人
+        // 会话明细接口始终返回该用户的全部渠道会话，便于排查与精确踢人
         var users = await BuildOnlineUsersAsync(dbContext, OidcAsDbContext(oidcDbContext), eventBus,
-            DateTime.UtcNow, TimeSpan.FromMinutes(thresholdMinutes), subjectId, logger: logger);
+            DateTime.UtcNow, subjectId);
 
         var user = users.FirstOrDefault();
         return user == null
@@ -98,67 +83,14 @@ public class OnlineUserService : ServiceBase
     }
 
     private record GrantRow(
-        string SubjectId, string Type, string ClientId, string? SessionId, string Key,
-        DateTime CreationTime, DateTime? ConsumedTime);
+        string SubjectId, string Type, string ClientId, string SessionId,
+        DateTime CreationTime, DateTime? ConsumedTime, string? Description);
 
-    /// <summary>渠道判定：SessionId 非空 = Web（浏览器 code 流），为空 = App（token-only 流）</summary>
-    internal static string ResolveChannel(string? sessionId)
-        => sessionId is null ? OnlineUserConsts.ChannelApp : OnlineUserConsts.ChannelWeb;
+    internal static string ResolveChannel(string sessionId)
+        => OnlineUserConsts.IsAppSession(sessionId) ? OnlineUserConsts.ChannelApp : OnlineUserConsts.ChannelWeb;
 
     // Masa 的 OidcDbContext 是包装类，隐式转换为 EF DbContext 后才能 Set<T>()（同 Application/Sso/QueryHandler 模式）
     private static DbContext OidcAsDbContext(OidcDbContext oidcDbContext) => oidcDbContext;
-
-    /// <summary>在线阈值与客户端 AT 寿命的联动系数：续期（refresh）只在 AT 过期时发生，所以两次续期的
-    /// 最大间隔 = AT 寿命；阈值低于 2 × AT 时，正常使用中的用户会在下一次续期之前被误判离线
-    /// （缺省值 120 分钟 = 2 × IS4 默认 AT 3600s 正是按这个公式取的，见 OnlineUserConsts）</summary>
-    internal const int OnlineThresholdToAccessTokenRatio = 2;
-
-    /// <summary>按租户内启用客户端的最大 AccessTokenLifetime（秒）推导安全的在线阈值（分钟），向上取整。
-    /// 阈值（DCC OnlineUser:OnlineThresholdMinutes）配得比它小就要准备看到"活跃用户显示离线"</summary>
-    internal static int SuggestedOnlineThresholdMinutes(int maxEnabledAccessTokenSeconds)
-        => (OnlineThresholdToAccessTokenRatio * maxEnabledAccessTokenSeconds + 59) / 60;
-
-    /// <summary>阈值是否低于联动下限（纯函数，测试锚定）</summary>
-    internal static bool ThresholdTooSmall(int thresholdMinutes, int maxEnabledAccessTokenSeconds)
-        => thresholdMinutes < SuggestedOnlineThresholdMinutes(maxEnabledAccessTokenSeconds);
-
-    /// <summary>阈值联动告警的节流状态：Ticks（UnixEpoch 起算）</summary>
-    static long _lastThresholdWarningTicks;
-
-    /// <summary>
-    /// 在线阈值联动告警：配置的阈值低于 2 × 最大启用客户端 AT 寿命时 LogWarning，提示调大
-    /// DCC OnlineUser:OnlineThresholdMinutes。每小时最多一条（阈值与客户端 AT 都可以热更，
-    /// 只告一次会漏掉后续的配置漂移）；比较逻辑是纯函数，告警与否不改变在线裁剪行为。
-    /// 并发下最多多打一条日志，可接受，不做重量级同步。
-    /// </summary>
-    static void WarnThresholdTooSmall(ILogger? logger, TimeSpan onlineThreshold, int maxEnabledAccessTokenSeconds)
-    {
-        if (logger == null)
-        {
-            return;
-        }
-
-        var thresholdMinutes = (int)Math.Ceiling(onlineThreshold.TotalMinutes);
-        if (!ThresholdTooSmall(thresholdMinutes, maxEnabledAccessTokenSeconds))
-        {
-            return;
-        }
-
-        var nowTicks = DateTime.UtcNow.Ticks;
-        if (nowTicks - Interlocked.Read(ref _lastThresholdWarningTicks) < TimeSpan.FromHours(1).Ticks)
-        {
-            return;
-        }
-
-        Interlocked.Exchange(ref _lastThresholdWarningTicks, nowTicks);
-        logger.LogWarning(
-            "Online threshold ({ThresholdMinutes} min) is below {Ratio} x the max enabled client AccessTokenLifetime ({MaxAtSeconds} s): " +
-            "actively used sessions can be misjudged as offline before their next refresh. " +
-            "Raise DCC 'OnlineUser:OnlineThresholdMinutes' to at least {SuggestedMinutes} min.",
-            thresholdMinutes, OnlineThresholdToAccessTokenRatio, maxEnabledAccessTokenSeconds,
-            SuggestedOnlineThresholdMinutes(maxEnabledAccessTokenSeconds));
-    }
-
 
     /// <summary>
     /// 会话事实源的读取与聚合。
@@ -174,6 +106,8 @@ public class OnlineUserService : ServiceBase
     /// - 最近续期：组内 MAX(COALESCE(ConsumedTime, CreationTime))，包含已消费行；
     /// - 从未续期的会话退化为 CreationTime（登录时刻），这是唯一可用的近似。
     ///
+    /// 不判定"在线/离线"：有存活会话的用户都返回，按存活会话的最近续期倒序（只用于排序与展示活跃度）。
+    ///
     /// 已知限制（见 online-user-kick_plan.md）：客户端配置 RefreshTokenUsage=ReUse 时不轮换、
     /// 不产生 ConsumedTime，活跃时间退化为登录时刻；纯门户用户（无 offline_access）同理。
     /// </summary>
@@ -182,46 +116,22 @@ public class OnlineUserService : ServiceBase
         DbContext oidcDbContext,
         IEventBus eventBus,
         DateTime now,
-        TimeSpan onlineThreshold,
-        string? subjectIdFilter = null,
-        string? channelFilter = null,
-        bool onlyOnline = false,
-        ILogger? logger = null)
+        string? subjectIdFilter = null)
     {
-        var renewedAfter = now - onlineThreshold;
-
         // 不再过滤 ConsumedTime：已消费行携带续期时间，是聚合"最近续期"的输入
         var grantsQuery = dbContext.Set<PersistedGrant>().AsNoTracking()
             .Where(g => (g.Type == OnlineUserConsts.RefreshTokenType || g.Type == OnlineUserConsts.PortalSessionType)
-                     && g.Expiration > now);
+                     && g.SessionId != null && g.SessionId != "" && g.Expiration > now);
         if (subjectIdFilter != null)
         {
             grantsQuery = grantsQuery.Where(g => g.SubjectId == subjectIdFilter);
         }
-        // 渠道 = SessionId 是否为空（与 ResolveChannel 同一规则），必须下推到聚合之前：
-        // 否则只统计另一个渠道的用户会因"有存活会话"而被错误保留
-        if (channelFilter == OnlineUserConsts.ChannelWeb)
-        {
-            grantsQuery = grantsQuery.Where(g => g.SessionId != null);
-        }
-        else if (channelFilter == OnlineUserConsts.ChannelApp)
-        {
-            grantsQuery = grantsQuery.Where(g => g.SessionId == null);
-        }
 
-        // 候选用户：SQL 侧只取 DISTINCT SubjectId，不再对整张表做 GROUP BY 聚合。
-        // refresh_token 的绝对寿命默认 30 天，闲置 grant 会长期留在表里：此前的"按用户聚合出存活 + 最近续期"
-        // 会为每个有 grant 的用户回传一行（并在库里对近乎全表做聚合），在线人数只占其中一小部分时极不划算，
-        // 而且这个接口常被前端轮询。
-        //   - onlyOnline（默认）：在线 ⇒ 存在"续期时刻晚于阈值"的行（MAX(COALESCE(ConsumedTime, CreationTime)) > 阈值
-        //     等价于存在这样一行），所以只取有近期活动行的用户，规模 ≈ 在线人数；
-        //   - 否则（排查"谁还挂着会话"）：有任一存活行（ConsumedTime == null）的用户。
-        // 这只是必要条件的粗筛：是否真有存活会话、存活会话的最近续期是否在阈值内，下面载入行之后在内存里精确复核
-        // （与此前 SQL 聚合 + 二次裁剪的最终结果一致）。
-        var candidateQuery = onlyOnline
-            ? grantsQuery.Where(g => (g.ConsumedTime ?? g.CreationTime) > renewedAfter)
-            : grantsQuery.Where(g => g.ConsumedTime == null);
-        var subjectIds = await candidateQuery
+        // 候选用户：有任一存活行（ConsumedTime == null）的用户。SQL 侧只取 DISTINCT SubjectId，不对整张表做 GROUP BY 聚合：
+        // refresh_token 的绝对寿命默认 30 天，闲置 grant 会长期留在表里，而这个接口常被前端轮询，
+        // 按用户聚合会让开销随闲置量增长。这只是必要条件的粗筛，是否真有存活会话下面载入行之后在内存里精确复核。
+        var subjectIds = await grantsQuery
+            .Where(g => g.ConsumedTime == null)
             .Select(g => g.SubjectId)
             .Distinct()
             .ToListAsync();
@@ -240,27 +150,24 @@ public class OnlineUserService : ServiceBase
             var chunk = subjectIds.Skip(offset).Take(chunkSize).ToList();
             rows.AddRange(await grantsQuery
                 .Where(g => chunk.Contains(g.SubjectId))
-                .Select(g => new GrantRow(g.SubjectId, g.Type, g.ClientId, g.SessionId, g.Key, g.CreationTime, g.ConsumedTime))
+                .Select(g => new GrantRow(g.SubjectId, g.Type, g.ClientId, g.SessionId!, g.CreationTime, g.ConsumedTime, g.Description))
                 .ToListAsync());
         }
 
         var clientInfos = await oidcDbContext.Set<Client>().AsNoTracking()
-            .Select(c => new { c.ClientId, c.ClientName, c.ClientType, c.Enabled, c.AccessTokenLifetime })
+            .Select(c => new { c.ClientId, c.ClientName, c.ClientType })
             .ToListAsync();
         var clientMap = clientInfos.GroupBy(c => c.ClientId).ToDictionary(g => g.Key, g => g.First());
 
-        // 阈值联动告警：续期信号间隔上界 = AT 寿命，阈值低于 2 × 最大启用客户端 AT 时，正常使用中的
-        // 用户会在下一次续期之前被误判离线（默认 120 = 2 × 3600s；调短 App 客户端 AT 时阈值可随之调小，
-        // 反之调大 AT 必须同步调大阈值，见 online-user-kick_plan.md 的 SOP）
-        var maxEnabledAtSeconds = clientInfos.Where(c => c.Enabled)
-            .Select(c => (int?)c.AccessTokenLifetime).Max() ?? 0;
-        WarnThresholdTooSmall(logger, onlineThreshold, maxEnabledAtSeconds);
-
         // 会话分组键：
         //   Web（sid 非空）按 (sid, clientId)——同一浏览器会话下每个客户端一条；
-        //   App（sid 为空）按 (sub, clientId)——单活策略保证只有一条存活行，已消费的旧行并入同一族；
-        //   门户行（sso_session）ClientId 是占位值，天然落在 web:{sid}:sso-portal 独立一组。
-        List<UserSessionDto> BuildSessions(IEnumerable<GrantRow> rows) => rows
+        //   App 每次登录有独立的 sid。
+        //   门户行（sso_session）的 ClientId 列没有真实客户端可填（填的是行类型本身），天然落在 web:{sid}:sso_session 独立一组。
+        List<UserSessionDto> BuildSessions(IEnumerable<GrantRow> rows)
+        {
+            var browserDevices = rows.Where(r => r.Type == OnlineUserConsts.PortalSessionType && r.SessionId != null)
+                .GroupBy(r => r.SessionId!).ToDictionary(g => g.Key, g => g.First().Description);
+            return rows
             .Select(r =>
             {
                 var isPortal = r.Type == OnlineUserConsts.PortalSessionType;
@@ -269,15 +176,17 @@ public class OnlineUserService : ServiceBase
                 {
                     r.SessionId,
                     r.ClientId,
-                    r.Key,
+                    Description = isPortal || OnlineUserConsts.IsAppSession(r.SessionId) ? r.Description :
+                        browserDevices.GetValueOrDefault(r.SessionId),
                     r.CreationTime,
                     r.ConsumedTime,
                     Channel = ResolveChannel(r.SessionId),
                     ClientName = isPortal ? "SSO 门户" : client?.ClientName ?? r.ClientId,
-                    ClientType = isPortal ? ClientTypes.Web : client?.ClientType ?? ClientTypes.Web
+                    ClientType = isPortal ? ClientTypes.Web : client?.ClientType ?? ClientTypes.Web,
+                    IsPortal = isPortal
                 };
             })
-            .GroupBy(r => r.SessionId is null ? $"app:{r.ClientId}" : $"web:{r.SessionId}:{r.ClientId}")
+            .GroupBy(r => (r.SessionId, r.ClientId))
             .Select(g =>
             {
                 // 存活行：未被消费。整组都已被消费说明续期链已终结（例如客户端换号/被顶号），
@@ -294,25 +203,29 @@ public class OnlineUserService : ServiceBase
                     alive.ClientName,
                     alive.ClientType,
                     alive.Channel,
-                    // GrantKey 必须是**存活行**的 Key：已消费行的 Key 早已不能用于 refresh
-                    alive.SessionId is null ? alive.Key : null,
                     g.Min(x => x.CreationTime),
-                    g.Max(x => x.ConsumedTime ?? x.CreationTime));
+                    g.Max(x => x.ConsumedTime ?? x.CreationTime),
+                    alive.IsPortal)
+                {
+                    DeviceSummary = alive.Description?.StartsWith(OnlineUserConsts.DeviceDescriptionPrefix, StringComparison.Ordinal) == true
+                        ? alive.Description[OnlineUserConsts.DeviceDescriptionPrefix.Length..] : null
+                };
             })
             .Where(s => s != null)
             .Select(s => s!)
             .OrderByDescending(s => s.LastRenewedAt)
             .ToList();
+        }
 
         var sessionDict = rows
             .Where(r => Guid.TryParse(r.SubjectId, out _))
             .GroupBy(r => r.SubjectId)
             .ToDictionary(g => g.Key, BuildSessions);
 
-        // 精确复核（候选用户只是 SQL 的粗筛，见上）：
-        // - 没有存活会话（只剩已终结的续期链、或渠道过滤后一个会话都不剩）→ 不出现；
-        // - 按**存活会话**的实际最近续期判定在线：候选条件里的"近期活动行"可能来自已终结的续期链
-        //   （例如 webapp 链 1 分钟前刚被顶号、只剩 10 小时前的门户行），不能据此放行 onlyOnline。
+        // 精确复核（候选用户只是 SQL 的粗筛，见上）：没有存活会话的用户不出现——
+        // 非 GUID 的 subject（解析不了画像），或两次查询之间会话刚被踢 / 被终结的用户。
+        // LastRenewed 只用来排序，取**存活会话**的最近续期：已终结的续期链
+        // （例如 webapp 链 1 分钟前刚被顶号）的活动时间不能拿来给用户排名。
         var survivors = new List<(string SubjectId, List<UserSessionDto> Sessions, DateTime LastRenewed)>(subjectIds.Count);
         foreach (var subjectId in subjectIds)
         {
@@ -321,13 +234,7 @@ public class OnlineUserService : ServiceBase
                 continue;
             }
 
-            var lastRenewed = userSessions.Max(s => s.LastRenewedAt);
-            if (onlyOnline && lastRenewed <= renewedAfter)
-            {
-                continue;
-            }
-
-            survivors.Add((subjectId, userSessions, lastRenewed));
+            survivors.Add((subjectId, userSessions, userSessions.Max(s => s.LastRenewedAt)));
         }
 
         // 画像只取最终会出现在结果里的用户（Search 在内存里按画像过滤，所以要覆盖全部幸存者，而不是只覆盖一页）
@@ -352,7 +259,6 @@ public class OnlineUserService : ServiceBase
                     portrait?.Account ?? s.SubjectId,
                     portrait?.DisplayName ?? string.Empty,
                     portrait?.Avatar ?? string.Empty,
-                    s.LastRenewed > renewedAfter,
                     s.Sessions.Count,
                     s.Sessions);
             })
@@ -385,8 +291,7 @@ public class OnlineUserService : ServiceBase
         // 若反过来先删行，Redis 一旦失败，行已删除，重试时快照为空——sid 水位线与 backchannel 目标都无从重建，
         // 门户 Cookie 与客户端登出就永久丢了。删行失败（极少见）则 Redis 侧已生效，重试会补删并重发通知（客户端处理重复的 logout_token 天然幂等）。
         //
-        // 快照（用于水位线 sid、backchannel 目标）。后面按同一过滤条件删除，而不是按快照主键删：
-        // 快照之后并发 refresh 新写入的 refresh_token 行也必须一并清掉，否则踢人后仍会残留一条有效 token
+        // 快照用于通知目标及全踢清理。即使旧链在删除后才落库，继承的旧版本也不能再用于续签。
         var grants = await FilterForKick(dbContext.Set<PersistedGrant>(), model).AsNoTracking().ToListAsync();
 
         // 1. 水位线（Admin 同步写，cookie 拦截不依赖 SSO 在线）
@@ -397,11 +302,21 @@ public class OnlineUserService : ServiceBase
         {
             // 无条件写（即便没有匹配到任何行）：上线前登录的浏览器没有 sso_session 行，
             // sub 水位线是让这些旧 Cookie 失效的唯一手段
-            await db.StringSetAsync(OnlineUserConsts.KickedAtSubjectKey(model.SubjectId), kickedAtMs, watermarkTtl);
+            // Atomic replacement; never expire or reuse an older login generation.
+            await db.StringSetAsync(KickWatermark.GenerationKey(model.SubjectId), Guid.NewGuid().ToString("N"));
         }
         foreach (var sid in GetWatermarkSessionIds(model, grants))
         {
-            await db.StringSetAsync(OnlineUserConsts.KickedAtSessionKey(sid), kickedAtMs, watermarkTtl);
+            await db.StringSetAsync(OnlineUserConsts.KickedAtSessionKey(sid), kickedAtMs,
+                OnlineUserConsts.IsAppSession(sid) ? (TimeSpan?)null : watermarkTtl);
+        }
+
+        // A validated/in-flight grant may already be absent from the snapshot. The target
+        // tuple is fully scoped, so persist its marker even on an empty snapshot or retry.
+        if (!string.IsNullOrEmpty(model.SessionId) && !string.IsNullOrEmpty(model.ClientId))
+        {
+            await db.StringSetAsync(OnlineUserConsts.RevokedClientSessionKey(model.SubjectId, model.SessionId, model.ClientId),
+                kickedAtMs, watermarkTtl);
         }
 
         // 2. Stream 通知 SSO 发 backchannel（SSO 不在线时消息滞留，恢复后补发）。
@@ -423,7 +338,16 @@ public class OnlineUserService : ServiceBase
         }
 
         // 3. 删行（AuthDbContext 与 SSO 同表，删行即生效——踢人后 refresh 返回 invalid_grant）
-        var removedCount = await FilterForKick(dbContext.Set<PersistedGrant>(), model).ExecuteDeleteAsync();
+        var removal = FilterForKick(dbContext.Set<PersistedGrant>(), model);
+        var removedCount = 0;
+        if (IsKickAll(model))
+        {
+            // Don't delete a genuine new login that already bound the replacement generation.
+            // A late write by an old refresh is inert because it retains the old generation.
+            foreach (var keys in grants.Select(g => g.Key).Chunk(1000))
+                removedCount += await removal.Where(g => keys.Contains(g.Key)).ExecuteDeleteAsync();
+        }
+        else removedCount = await removal.ExecuteDeleteAsync();
 
         // 4. 审计（失败不阻断踢人）
         try
@@ -452,27 +376,16 @@ public class OnlineUserService : ServiceBase
         {
             return "SubjectId is required.";
         }
-        // 单独的 ClientId 语义不明（曾会退化成踢该用户全部），必须与 SessionId 一起使用
-        if (!string.IsNullOrEmpty(model.ClientId)
-            && string.IsNullOrEmpty(model.SessionId)
-            && string.IsNullOrEmpty(model.GrantKey))
-        {
-            return "ClientId must be used together with SessionId.";
-        }
-        // GrantKey 已经唯一确定一行，再带 SessionId 语义冲突（过滤会静默以 GrantKey 为准），直接拒绝
-        if (!string.IsNullOrEmpty(model.GrantKey) && !string.IsNullOrEmpty(model.SessionId))
-        {
-            return "GrantKey and SessionId cannot be used together.";
-        }
-        return null;
+        if (model.AllSessions)
+            return model.SessionId == null && model.ClientId == null ? null : "AllSessions cannot have a session target.";
+        return string.IsNullOrWhiteSpace(model.SessionId) ? "SessionId is required." : null;
     }
 
-    /// <summary>"踢该用户全部会话"：既没有 GrantKey 也没有 SessionId</summary>
     internal static bool IsKickAll(KickOnlineUserModel model)
-        => string.IsNullOrEmpty(model.GrantKey) && string.IsNullOrEmpty(model.SessionId);
+        => model.AllSessions;
 
     /// <summary>
-    /// 踢人四级粒度的行过滤：GrantKey &gt; sid+client &gt; sid &gt; 全部（均强制限定 SubjectId）。
+    /// 按显式目标过滤，所有操作均限定 SubjectId。
     /// **所有分支统一排除 user_consent**：踢人只终止会话，不撤销用户的授权同意。
     /// 其余类型（refresh_token / reference_token / authorization_code / sso_session）一律删除——
     /// 用排除式而非白名单，以后出现新的 grant 类型默认也会被删，对踢人更安全。
@@ -481,20 +394,12 @@ public class OnlineUserService : ServiceBase
     {
         var grantsQuery = query.Where(g => g.SubjectId == model.SubjectId
                                         && g.Type != OnlineUserConsts.UserConsentType);
-        if (!string.IsNullOrEmpty(model.GrantKey))
-        {
-            return grantsQuery.Where(g => g.Key == model.GrantKey);
-        }
+        if (ValidateKick(model) != null) return grantsQuery.Where(_ => false);
         if (!string.IsNullOrEmpty(model.SessionId))
         {
             return string.IsNullOrEmpty(model.ClientId)
                 ? grantsQuery.Where(g => g.SessionId == model.SessionId)
                 : grantsQuery.Where(g => g.SessionId == model.SessionId && g.ClientId == model.ClientId);
-        }
-        if (!string.IsNullOrEmpty(model.ClientId))
-        {
-            // 防御：即使绕过了 ValidateKick，也不能让"只有 ClientId"退化为踢全部
-            return grantsQuery.Where(_ => false);
         }
         return grantsQuery;
     }
@@ -512,9 +417,11 @@ public class OnlineUserService : ServiceBase
             return new List<string>();
         }
 
+        if (OnlineUserConsts.IsAppSession(model.SessionId) && string.IsNullOrEmpty(model.ClientId))
+            return new List<string> { model.SessionId! }; // retries / an in-flight rotation can have an empty snapshot
+
         var wholeBrowser = !string.IsNullOrEmpty(model.SessionId)
-            && string.IsNullOrEmpty(model.ClientId)
-            && string.IsNullOrEmpty(model.GrantKey);
+            && string.IsNullOrEmpty(model.ClientId);
 
         return deleted
             .Where(g => !string.IsNullOrEmpty(g.SessionId)
@@ -540,8 +447,7 @@ public class OnlineUserService : ServiceBase
     private static string BuildKickDescription(
         KickOnlineUserModel model, string? operatorName, int removedCount, List<string> clientIds)
     {
-        var scope = !string.IsNullOrEmpty(model.GrantKey)
-            ? "单个登录会话"
+        var scope = OnlineUserConsts.IsAppSession(model.SessionId) ? "单个 App 登录会话"
             : !string.IsNullOrEmpty(model.SessionId)
                 ? string.IsNullOrEmpty(model.ClientId) ? "浏览器会话" : "浏览器会话中的单个客户端"
                 : "全部会话";

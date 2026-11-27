@@ -24,8 +24,8 @@ namespace Masa.Auth.Service.Admin.Tests;
 ///    所以同族所有行的 CreationTime 恒等于登录时刻，真正的续期时刻在已消费旧行的 ConsumedTime 上。
 ///    夹具按这个真实形态构造（同族 CreationTime 相同、仅 ConsumedTime 不同），
 ///    否则"取 MAX(CreationTime)"这类错误实现会被测成绿的；
-/// 3. 在线过滤：Expiration 过期的行不计入；整组都已消费（续期链已死）不展示；
-///    最近续期早于阈值的用户 IsOnline=false（onlyOnline=false 时仍出现在列表）；
+/// 3. 存活过滤：Expiration 过期的行不计入；整组都已消费（续期链已死）不展示；
+///    没有"在线/离线"判定：闲置很久但仍有存活行的用户照常出现，只按最近续期排序；
 /// 4. 踢人粒度：单 grantKey / sid+client / sid / 全部（均限定 SubjectId）；
 ///    所有分支都保留 user_consent；单独的 ClientId 无效（400 / 不匹配任何行）；
 /// 5. 踢人的派生结果：水位线 sid 集合（<see cref="OnlineUserService.GetWatermarkSessionIds"/>）、
@@ -59,12 +59,12 @@ public class OnlineUserSessionTests : IAsyncLifetime
             // sub-A：同一浏览器会话下的另一个客户端，从未续期 → 最近续期退化为登录时刻
             Row("rt-a3", "refresh_token", SubA, "webapp2", "sid-1", loginAt, Now.AddDays(10)),
             // sub-A：门户会话行（记住我 30 天），CreationTime 只在登录时写一次
-            Row("sso-session:a:sid-1", OnlineUserConsts.PortalSessionType, SubA, "sso-portal", "sid-1", loginAt, Now.AddDays(30)),
+            Row("sso-session:a:sid-1", OnlineUserConsts.PortalSessionType, SubA, OnlineUserConsts.PortalSessionType, "sid-1", loginAt, Now.AddDays(30)),
             // sub-A：App（ROPC，无 sid）
             Row("rt-a4", "refresh_token", SubA, "app1", null, Now.AddMinutes(-10), Now.AddDays(10)),
             // sub-A：授权同意（用户对 webapp 的 consent）不是会话：不进在线列表，踢人时也必须保留
             Row("consent-a1", OnlineUserConsts.UserConsentType, SubA, "webapp", null, Now.AddDays(-5), Now.AddDays(60)),
-            // sub-B：10 小时前登录且从未续期 → 超出默认阈值（120 分钟），IsOnline=false 但有存活行
+            // sub-B：10 小时前登录且从未续期 → 闲置很久，但仍有存活行，照常出现在列表里（没有在线阈值）
             Row("rt-b1", "refresh_token", SubB, "app1", null, Now.AddHours(-10), Now.AddDays(10)),
             // sub-B：已过期的行不计入
             Row("rt-b2", "refresh_token", SubB, "app1", null, Now.AddHours(-20), Now.AddHours(-15)));
@@ -81,7 +81,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
         Set(grant, nameof(PersistedGrant.Type), type);
         Set(grant, nameof(PersistedGrant.SubjectId), sub);
         Set(grant, nameof(PersistedGrant.ClientId), client);
-        Set(grant, nameof(PersistedGrant.SessionId), sid);
+        Set(grant, nameof(PersistedGrant.SessionId), sid ?? (type == "refresh_token" && client == "app1" ? "app:" + sub : null));
         Set(grant, nameof(PersistedGrant.CreationTime), creation);
         Set(grant, nameof(PersistedGrant.Expiration), expiration);
         Set(grant, nameof(PersistedGrant.ConsumedTime), consumed);
@@ -93,21 +93,44 @@ public class OnlineUserSessionTests : IAsyncLifetime
         typeof(T).GetProperty(propertyName)!.SetValue(target, value);
 
     [Fact]
-    public async Task Sessions_AreGrouped_WithChannelAndThreshold()
+    public async Task SameAppDevices_ListAndRevokeByLoginAcrossRotation()
+    {
+        using var db = new SqliteAuthDb();
+        var grants = db.Context.Set<PersistedGrant>();
+        var first = Row("old", "refresh_token", SubX, "mobile", "app:first", Now, Now.AddDays(1));
+        Set(first, nameof(PersistedGrant.Description), "masa-device:OkHttp · Android");
+        grants.AddRange(first, Row("other", "refresh_token", SubX, "mobile", "app:second", Now, Now.AddDays(1)));
+        await db.Context.SaveChangesAsync();
+
+        var sessions = Assert.Single(await BuildWithAsync(db)).Sessions;
+        Assert.Equal(2, sessions.Count);
+        var selected = sessions.Single(s => s.DeviceSummary == "OkHttp · Android");
+        Assert.Equal("App", selected.Channel);
+        Set(first, nameof(PersistedGrant.ConsumedTime), Now);
+        grants.Add(Row("rotated", "refresh_token", SubX, "mobile", "app:first", Now, Now.AddDays(1)));
+        await db.Context.SaveChangesAsync();
+
+        await OnlineUserService.FilterForKick(grants, new KickOnlineUserModel(SubX, SessionId: selected.SessionId)).ExecuteDeleteAsync();
+        Assert.Equal("app:second", Assert.Single(Assert.Single(await BuildWithAsync(db)).Sessions).SessionId);
+    }
+
+    [Fact]
+    public async Task Sessions_AreGrouped_WithChannel()
     {
         var users = await BuildAsync();
 
         var userA = users.Single(u => u.UserId == Guid.Parse(SubA));
-        Assert.True(userA.IsOnline);
         Assert.Equal(4, userA.Sessions.Count); // web:webapp / web:webapp2 / web:门户 / app:app1
 
         var portalSession = userA.Sessions.Single(s => s.ClientName == "SSO 门户");
         Assert.Equal(OnlineUserConsts.ChannelWeb, portalSession.Channel);
         Assert.Equal("sid-1", portalSession.SessionId);
-        Assert.Null(portalSession.GrantKey); // 门户/浏览器会话按 sid 踢，无单行 key
+        Assert.True(portalSession.IsPortal);
+        Assert.Single(userA.Sessions, s => s.IsPortal); // 其余会话都不是门户行
 
         var webApp = userA.Sessions.Single(s => s.ClientId == "webapp");
         Assert.Equal("Web 应用", webApp.ClientName);
+        Assert.False(webApp.IsPortal);
         Assert.Equal(ClientTypes.Web, webApp.ClientType);
         Assert.Equal(OnlineUserConsts.ChannelWeb, webApp.Channel);
         // 三代行共享登录时刻：LoginTime 是登录时间，不是"窗口起点"
@@ -120,25 +143,26 @@ public class OnlineUserSessionTests : IAsyncLifetime
         Assert.Equal(Now.AddHours(-2), neverRenewed.LoginTime);
         Assert.Equal(Now.AddHours(-2), neverRenewed.LastRenewedAt);
 
-        var app1 = userA.Sessions.Single(s => s.ClientId == "app1" && s.SessionId == null);
+        var app1 = userA.Sessions.Single(s => s.ClientId == "app1");
         Assert.Equal("手机 App", app1.ClientName);
         Assert.Equal(ClientTypes.Native, app1.ClientType);
         Assert.Equal(OnlineUserConsts.ChannelApp, app1.Channel);
-        Assert.Equal("rt-a4", app1.GrantKey); // App 会话按存活行的 Key 踢
+        Assert.Equal("app:" + SubA, app1.SessionId);
+        Assert.False(app1.IsPortal);
 
+        // 闲置很久（10 小时前登录、从未续期）的用户照常列出：没有在线阈值，只看有没有存活会话
         var userB = users.Single(u => u.UserId == Guid.Parse(SubB));
-        Assert.False(userB.IsOnline); // 最近续期早于阈值
         Assert.Single(userB.Sessions); // 过期行不计入
         // 排序：最近续期者优先
         Assert.Equal(userA.UserId, users[0].UserId);
     }
 
     [Fact]
-    public async Task LongSession_RenewedHourly_StaysOnline()
+    public async Task LongSession_RenewedHourly_ReportsLatestRenewal_NotLoginTime()
     {
         // 回归用例：8 小时前登录、此后每小时轮换一次。
         // 同族所有行 CreationTime 都是登录时刻（IS4 真实形态），只有 ConsumedTime 逐小时推进。
-        // 旧实现取 MAX(CreationTime) 会把这种"一直在用"的用户判成离线。
+        // 旧实现取 MAX(CreationTime) 会把"最近续期"算成 8 小时前的登录时刻。
         using var db = new SqliteAuthDb();
         var loginAt = Now.AddHours(-8);
         var grants = db.Context.Set<PersistedGrant>();
@@ -157,11 +181,10 @@ public class OnlineUserSessionTests : IAsyncLifetime
 
         Assert.Equal(Now.AddHours(-1), user.Sessions.Single().LastRenewedAt); // 最后一次续期在 1 小时前
         Assert.Equal(loginAt, user.Sessions.Single().LoginTime);
-        Assert.True(user.IsOnline);
     }
 
     [Fact]
-    public async Task FullyConsumedChain_IsNotShown_ButOnlyOnlineToggleDoesNotResurrectIt()
+    public async Task FullyConsumedChain_IsNotShown()
     {
         // 续期链已终结（例如被顶号/踢人后残留）：所有行都已消费，没有可用的 refresh_token。
         // 这些行只是历史活跃记录，不能作为会话展示。
@@ -172,50 +195,66 @@ public class OnlineUserSessionTests : IAsyncLifetime
         await db.Context.SaveChangesAsync();
 
         Assert.Empty(await BuildWithAsync(db));
-        Assert.Empty(await BuildWithAsync(db, onlyOnline: false));
     }
 
     [Fact]
-    public async Task OnlyOnline_IgnoresRecentActivityOfDeadChains()
+    public async Task DeadChain_IsNotShown_AndItsRecentActivityDoesNotLeakIntoLiveSessions()
     {
-        // 边界：SQL 侧的 subject 级聚合会把"已消费行的最近续期"也算进 LastRenewedAt。
-        // sub-Y 的 webapp 链 1 分钟前刚被终结（所有行都已消费），只剩 10 小时前的门户行——
-        // 存活会话的最近续期是 10 小时前，必须被判为离线并从默认列表里剔除。
+        // 边界：已终结的续期链（所有行都已消费）带着很新的 ConsumedTime，不能影响存活会话的展示。
+        // sub-Y 的 webapp 链 1 分钟前刚被终结，只剩 10 小时前登录的门户行——
+        // 列表里只有门户会话，它的最近续期就是 10 小时前的登录时刻，而不是死链的 1 分钟前。
         using var db = new SqliteAuthDb();
         db.Context.Set<PersistedGrant>().AddRange(
             Row("rt-y-dead", "refresh_token", SubY, "webapp", "sid-y", Now.AddHours(-10), Now.AddDays(10), consumed: Now.AddMinutes(-1)),
-            Row("sso-session:y:sid-y", OnlineUserConsts.PortalSessionType, SubY, "sso-portal", "sid-y", Now.AddHours(-10), Now.AddDays(30)));
+            Row("sso-session:y:sid-y", OnlineUserConsts.PortalSessionType, SubY, OnlineUserConsts.PortalSessionType, "sid-y", Now.AddHours(-10), Now.AddDays(30)));
         await db.Context.SaveChangesAsync();
 
-        Assert.Empty(await BuildWithAsync(db, onlyOnline: true));
-
-        var all = Assert.Single(await BuildWithAsync(db, onlyOnline: false));
-        Assert.False(all.IsOnline);
+        var user = Assert.Single(await BuildWithAsync(db));
         // 只剩门户会话（webapp 链已终态，不展示）
-        Assert.Equal("sso-portal", all.Sessions.Single().ClientId);
+        var portalOnly = user.Sessions.Single();
+        Assert.True(portalOnly.IsPortal);
+        Assert.Equal(Now.AddHours(-10), portalOnly.LastRenewedAt);
     }
 
     [Fact]
-    public async Task OnlyOnline_FiltersIdleUsers_ByDefault()
+    public async Task IsPortal_FollowsGrantType_NotTheClientIdPlaceholder()
     {
-        // sub-B 最近续期是 10 小时前，超出默认阈值：默认列表只返回在线用户
-        var online = await BuildAsync(onlyOnline: true);
-        Assert.DoesNotContain(online, u => u.UserId == Guid.Parse(SubB));
-        Assert.Contains(online, u => u.UserId == Guid.Parse(SubA));
+        // 门户行的 ClientId 只是占位值，识别依据是行类型（sso_session）。两个方向都要锚定：
+        // 占位值换成别的字符串，仍是门户行；ClientId 恰好等于门户行常用值的 refresh_token 行，不是门户行。
+        using var db = new SqliteAuthDb();
+        db.Context.Set<PersistedGrant>().AddRange(
+            Row("sso-session:x:sid-x", OnlineUserConsts.PortalSessionType, SubX, "any-placeholder", "sid-x", Now.AddMinutes(-5), Now.AddDays(30)),
+            Row("rt-x1", "refresh_token", SubX, OnlineUserConsts.PortalSessionType, "sid-x", Now.AddMinutes(-5), Now.AddDays(10)));
+        await db.Context.SaveChangesAsync();
 
-        // 关掉开关用于排查"谁还挂着会话"：闲置但仍有存活行的用户回来了
-        var all = await BuildAsync(onlyOnline: false);
-        var userB = all.Single(u => u.UserId == Guid.Parse(SubB));
-        Assert.False(userB.IsOnline);
+        var user = Assert.Single(await BuildWithAsync(db));
+
+        var portal = user.Sessions.Single(s => s.ClientId == "any-placeholder");
+        Assert.True(portal.IsPortal);
+        Assert.Equal("SSO 门户", portal.ClientName);
+
+        var lookalike = user.Sessions.Single(s => s.ClientId == OnlineUserConsts.PortalSessionType);
+        Assert.False(lookalike.IsPortal);
+        Assert.NotEqual("SSO 门户", lookalike.ClientName);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task CandidateSelection_IsPushedDownAsDistinctSubjects_NotAFullTableGroupBy(bool onlyOnline)
+    [Fact]
+    public async Task IdleUsers_AreStillListed_BecauseThereIsNoOnlineThreshold()
+    {
+        // 不再有"在线/离线"判定：sub-B 10 小时前登录后从未续期，只要还有存活会话就照常列出，
+        // 排在最近续期的 sub-A 之后（排序是活跃度唯一的体现）
+        var users = await BuildAsync();
+
+        Assert.Equal(
+            new[] { SubA, SubB }.Select(Guid.Parse).ToArray(),
+            users.Select(u => u.UserId).ToArray());
+    }
+
+    [Fact]
+    public async Task CandidateSelection_IsPushedDownAsDistinctSubjects_NotAFullTableGroupBy()
     {
         // 候选用户只取 DISTINCT SubjectId，不再对整张 PersistedGrant 做 GROUP BY 聚合回传"每个有 grant 的用户一行"。
-        // 这个接口常被前端轮询，闲置 grant（默认保留 30 天）远多于在线会话，聚合会让开销随闲置量增长而不是随在线量增长
+        // 这个接口常被前端轮询，闲置 grant（默认保留 30 天）长期留在表里，聚合会让开销随闲置量增长
         var commands = new CommandCapture();
         using var db = new SqliteAuthDb(commands);
         var idle = Enumerable.Range(0, 30).Select(i =>
@@ -225,12 +264,12 @@ public class OnlineUserSessionTests : IAsyncLifetime
         await db.Context.SaveChangesAsync();
         commands.Clear();
 
-        var users = await BuildWithAsync(db, onlyOnline: onlyOnline);
+        var users = await BuildWithAsync(db);
 
         Assert.All(commands.Statements, sql => Assert.DoesNotContain("GROUP BY", sql, StringComparison.OrdinalIgnoreCase));
         Assert.Contains(commands.Statements, sql => sql.Contains("DISTINCT", StringComparison.OrdinalIgnoreCase));
-        // onlyOnline：只有近期活跃的用户；否则：所有有存活会话的用户（含 30 个闲置的）
-        Assert.Equal(onlyOnline ? 1 : 31, users.Count);
+        // 所有有存活会话的用户都在列表里（含 30 个闲置的）
+        Assert.Equal(31, users.Count);
         Assert.Equal(Guid.Parse(SubA), users[0].UserId); // 最近续期者排第一
     }
 
@@ -246,7 +285,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
             Row("rt-4", "refresh_token", SubY, "app1", null, Now.AddMinutes(-20), Now.AddDays(10))); // 与 SubA 并列
         await db.Context.SaveChangesAsync();
 
-        var users = await BuildWithAsync(db, onlyOnline: true);
+        var users = await BuildWithAsync(db);
 
         Assert.Equal(
             new[] { SubX, SubA, SubY, SubB }.Select(Guid.Parse).ToArray(),
@@ -263,7 +302,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
             Row("rt-a", "refresh_token", SubA, "app1", null, Now.AddMinutes(-10), Now.AddDays(10)));
         await db.Context.SaveChangesAsync();
 
-        var users = await BuildWithAsync(db, onlyOnline: true);
+        var users = await BuildWithAsync(db);
 
         Assert.Equal(Guid.Parse(SubA), Assert.Single(users).UserId);
     }
@@ -293,63 +332,10 @@ public class OnlineUserSessionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Threshold_ControlsOnlineFlag()
-    {
-        var users = await BuildAsync(onlineThreshold: TimeSpan.FromHours(11));
-        Assert.True(users.Single(u => u.UserId == Guid.Parse(SubB)).IsOnline);
-
-        users = await BuildAsync(onlineThreshold: TimeSpan.FromMinutes(30));
-        Assert.False(users.Single(u => u.UserId == Guid.Parse(SubB)).IsOnline);
-        // sub-A 最近续期（App 行 -10min）仍在 30 分钟阈值内
-        Assert.True(users.Single(u => u.UserId == Guid.Parse(SubA)).IsOnline);
-    }
-
-    [Fact]
-    public async Task ChannelFilter_App_ReturnsOnlyAppSessions_AndRecomputesCountAndOnline()
-    {
-        var users = await BuildAsync(channel: OnlineUserConsts.ChannelApp);
-
-        // sub-A 同时有 Web 与 App 会话：只保留 App 的一条；sub-B 只有 App 会话
-        var userA = users.Single(u => u.UserId == Guid.Parse(SubA));
-        var app = Assert.Single(userA.Sessions);
-        Assert.Equal("app1", app.ClientId);
-        Assert.Equal(OnlineUserConsts.ChannelApp, app.Channel);
-        Assert.Equal(1, userA.SessionCount);
-        Assert.True(userA.IsOnline);
-        Assert.Contains(users, u => u.UserId == Guid.Parse(SubB));
-        Assert.All(users, u => Assert.All(u.Sessions, s => Assert.Equal(OnlineUserConsts.ChannelApp, s.Channel)));
-    }
-
-    [Fact]
-    public async Task ChannelFilter_Web_ReturnsOnlyWebSessions_AndDropsUsersWithoutThem()
-    {
-        var users = await BuildAsync(channel: OnlineUserConsts.ChannelWeb);
-
-        // sub-B 只有 App 会话 → 不出现；sub-A 只剩 webapp / webapp2 / 门户 三个 Web 会话
-        var userA = Assert.Single(users);
-        Assert.Equal(Guid.Parse(SubA), userA.UserId);
-        Assert.Equal(3, userA.Sessions.Count);
-        Assert.Equal(3, userA.SessionCount);
-        Assert.All(userA.Sessions, s => Assert.Equal(OnlineUserConsts.ChannelWeb, s.Channel));
-    }
-
-    [Fact]
-    public async Task ChannelFilter_IsOnline_IsComputedWithinTheChannel()
-    {
-        // 阈值 15 分钟：sub-A 的 App 会话（从未续期，最近续期=登录时刻 -10min）在线；
-        // Web 侧最近续期是 webapp 的 -30min（来自已消费旧行），已超出
-        var app = await BuildAsync(onlineThreshold: TimeSpan.FromMinutes(15), channel: OnlineUserConsts.ChannelApp);
-        Assert.True(app.Single(u => u.UserId == Guid.Parse(SubA)).IsOnline);
-
-        var web = await BuildAsync(onlineThreshold: TimeSpan.FromMinutes(15), channel: OnlineUserConsts.ChannelWeb);
-        Assert.False(web.Single(u => u.UserId == Guid.Parse(SubA)).IsOnline);
-    }
-
-    [Fact]
-    public async Task KickFilter_GrantKey_DeletesSingleAppSession()
+    public async Task KickFilter_AppSession_DeletesSingleAppSession()
     {
         var query = _db.Context.Set<PersistedGrant>();
-        var removed = await OnlineUserService.FilterForKick(query, new KickOnlineUserModel(SubA, GrantKey: "rt-a4")).ToListAsync();
+        var removed = await OnlineUserService.FilterForKick(query, new KickOnlineUserModel(SubA, SessionId: "app:" + SubA)).ToListAsync();
         var grant = Assert.Single(removed);
         Assert.Equal("rt-a4", grant.Key);
     }
@@ -376,7 +362,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
     [Fact]
     public async Task KickFilter_KickAll_DeletesEverySessionRow_ButKeepsUserConsent()
     {
-        var removed = await Kick(new KickOnlineUserModel(SubA));
+        var removed = await Kick(new KickOnlineUserModel(SubA, AllSessions: true));
         // rt-a1/a2/a3/a4 + 淘汰行 rt-old + 门户行；user_consent 保留
         Assert.Equal(6, removed.Count);
         Assert.DoesNotContain(removed, g => g.Type == OnlineUserConsts.UserConsentType);
@@ -402,7 +388,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
     {
         // 与 KickUserAsync 相同的删除方式：按同一过滤条件 ExecuteDelete（而非按快照主键删）
         var deleted = await OnlineUserService.FilterForKick(
-            _db.Context.Set<PersistedGrant>(), new KickOnlineUserModel(SubA)).ExecuteDeleteAsync();
+            _db.Context.Set<PersistedGrant>(), new KickOnlineUserModel(SubA, AllSessions: true)).ExecuteDeleteAsync();
         Assert.Equal(6, deleted);
 
         var remaining = await _db.Context.Set<PersistedGrant>().AsNoTracking().Select(g => g.Key).ToListAsync();
@@ -424,39 +410,12 @@ public class OnlineUserSessionTests : IAsyncLifetime
         var wholeSession = await Kick(new KickOnlineUserModel(SubA, SessionId: "sid-1"));
         Assert.Contains(wholeSession, g => g.Key == "ref-a1" && g.Type == "reference_token");
 
-        var kickAll = await Kick(new KickOnlineUserModel(SubA));
+        var kickAll = await Kick(new KickOnlineUserModel(SubA, AllSessions: true));
         Assert.Contains(kickAll, g => g.Key == "ref-a1");
 
         // 踢 sid+client：reference 行属于该客户端会话，同样被删
         var singleClient = await Kick(new KickOnlineUserModel(SubA, SessionId: "sid-1", ClientId: "secureapp"));
         Assert.Contains(singleClient, g => g.Key == "ref-a1" && g.Type == "reference_token");
-    }
-
-    [Fact]
-    public void SuggestedOnlineThreshold_DefaultsToTwiceTheDefaultAccessTokenLifetime()
-    {
-        // 2 × IS4 默认 AT 3600s = 120 分钟，与 OnlineUserConsts.DefaultOnlineThresholdMinutes 对齐（联动公式锚定）
-        Assert.Equal(OnlineUserConsts.DefaultOnlineThresholdMinutes, OnlineUserService.SuggestedOnlineThresholdMinutes(3600));
-    }
-
-    [Fact]
-    public void SuggestedOnlineThreshold_RoundsUp_AndHandlesZero()
-    {
-        Assert.Equal(30, OnlineUserService.SuggestedOnlineThresholdMinutes(900)); // 15min AT → 30min
-        Assert.Equal(21, OnlineUserService.SuggestedOnlineThresholdMinutes(601));   // ceil(1202s / 60)
-        Assert.Equal(0, OnlineUserService.SuggestedOnlineThresholdMinutes(0));      // 无启用客户端 → 不约束
-    }
-
-    [Fact]
-    public void ThresholdTooSmall_DetectsClientLifetimeDrift()
-    {
-        // 边界：等于建议值视为足够（阈值 == 2 × AT 时不会误判在线用户）
-        Assert.False(OnlineUserService.ThresholdTooSmall(120, 3600));
-        Assert.True(OnlineUserService.ThresholdTooSmall(119, 3600));
-        // 客户端把 AT 调大到 2h、阈值没跟上——运行时告警要捕捉的漂移
-        Assert.True(OnlineUserService.ThresholdTooSmall(120, 7200));
-        // L1 把 App AT 调短（15min）后，默认阈值 120 依然满足联动
-        Assert.False(OnlineUserService.ThresholdTooSmall(120, 900));
     }
 
     [Fact]
@@ -473,32 +432,25 @@ public class OnlineUserSessionTests : IAsyncLifetime
     }
 
     [Fact]
-    public void ValidateKick_GrantKeyWithSessionId_IsRejected()
+    public void ValidateKick_AmbiguousOrMissingTarget_IsRejected()
     {
-        // GrantKey 已唯一确定一行，再带 SessionId 语义冲突（过滤会静默以 GrantKey 为准）
         Assert.NotNull(OnlineUserService.ValidateKick(
-            new KickOnlineUserModel(SubA, SessionId: "sid-1", GrantKey: "rt-a2")));
-        // GrantKey + ClientId（无 SessionId）仍合法：GrantKey 优先
-        Assert.Null(OnlineUserService.ValidateKick(
-            new KickOnlineUserModel(SubA, ClientId: "webapp", GrantKey: "rt-a2")));
+            new KickOnlineUserModel(SubA, SessionId: "sid-1", AllSessions: true)));
+        Assert.NotNull(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA)));
     }
 
     [Fact]
     public async Task KickFilter_EveryBranch_KeepsUserConsent()
     {
         // "踢人不撤销授权同意"是承诺给用户的语义：不只"踢全部"分支要遵守。
-        // 这里用指向 consent 行本身的 GrantKey 验证排除条件在所有分支上都生效。
-        var byGrantKey = await Kick(new KickOnlineUserModel(SubA, GrantKey: "consent-a1"));
-        Assert.Empty(byGrantKey);
-
-        Assert.DoesNotContain(await Kick(new KickOnlineUserModel(SubA)), g => g.Type == OnlineUserConsts.UserConsentType);
+        Assert.DoesNotContain(await Kick(new KickOnlineUserModel(SubA, AllSessions: true)), g => g.Type == OnlineUserConsts.UserConsentType);
         Assert.DoesNotContain(await Kick(new KickOnlineUserModel(SubA, SessionId: "sid-1")),
             g => g.Type == OnlineUserConsts.UserConsentType);
         Assert.DoesNotContain(await Kick(new KickOnlineUserModel(SubA, SessionId: "sid-1", ClientId: "webapp")),
             g => g.Type == OnlineUserConsts.UserConsentType);
 
         // 踢完再确认 consent 行仍在库里
-        await OnlineUserService.FilterForKick(_db.Context.Set<PersistedGrant>(), new KickOnlineUserModel(SubA))
+        await OnlineUserService.FilterForKick(_db.Context.Set<PersistedGrant>(), new KickOnlineUserModel(SubA, AllSessions: true))
             .ExecuteDeleteAsync();
         var remaining = await _db.Context.Set<PersistedGrant>().AsNoTracking().Select(g => g.Type).ToListAsync();
         Assert.Contains(OnlineUserConsts.UserConsentType, remaining);
@@ -507,16 +459,16 @@ public class OnlineUserSessionTests : IAsyncLifetime
     [Fact]
     public void ValidateKick_LegalCombinations_Pass()
     {
-        Assert.Null(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA)));
+        Assert.Null(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA, AllSessions: true)));
         Assert.Null(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA, SessionId: "sid-1")));
         Assert.Null(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA, SessionId: "sid-1", ClientId: "webapp")));
-        Assert.Null(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA, GrantKey: "rt-a4")));
+        Assert.Null(OnlineUserService.ValidateKick(new KickOnlineUserModel(SubA, SessionId: "app:" + SubA)));
     }
 
     [Fact]
     public async Task WatermarkSessionIds_KickAll_IsEmpty_BecauseSubjectWatermarkCoversIt()
     {
-        var model = new KickOnlineUserModel(SubA);
+        var model = new KickOnlineUserModel(SubA, AllSessions: true);
         Assert.True(OnlineUserService.IsKickAll(model));
         Assert.Empty(OnlineUserService.GetWatermarkSessionIds(model, await Kick(model)));
     }
@@ -538,20 +490,16 @@ public class OnlineUserSessionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task WatermarkSessionIds_SingleAppOrClientGrant_IsEmpty()
+    public async Task WatermarkSessionIds_SingleApp_MarksOnlyItsSession()
     {
-        var app = new KickOnlineUserModel(SubA, GrantKey: "rt-a4");
-        Assert.Empty(OnlineUserService.GetWatermarkSessionIds(app, await Kick(app)));
-
-        // 删除的是带 sid 的 refresh_token 行（不是门户行）：只终止该客户端，不拒绝门户 Cookie
-        var webGrant = new KickOnlineUserModel(SubA, GrantKey: "rt-a2");
-        Assert.Empty(OnlineUserService.GetWatermarkSessionIds(webGrant, await Kick(webGrant)));
+        var app = new KickOnlineUserModel(SubA, SessionId: "app:" + SubA);
+        Assert.Equal(app.SessionId, Assert.Single(OnlineUserService.GetWatermarkSessionIds(app, await Kick(app))));
     }
 
     [Fact]
     public async Task WatermarkSessionIds_DeletingPortalRowByKey_RejectsThatBrowser()
     {
-        var model = new KickOnlineUserModel(SubA, GrantKey: "sso-session:a:sid-1");
+        var model = new KickOnlineUserModel(SubA, "sid-1", OnlineUserConsts.PortalSessionType);
         var sids = OnlineUserService.GetWatermarkSessionIds(model, await Kick(model));
         Assert.Equal(new[] { "sid-1" }, sids);
     }
@@ -559,12 +507,12 @@ public class OnlineUserSessionTests : IAsyncLifetime
     [Fact]
     public async Task BuildKickTargets_KickAll_SplitsBySid_AndGroupsSidlessAppRowsTogether()
     {
-        var targets = OnlineUserService.BuildKickTargets(await Kick(new KickOnlineUserModel(SubA)));
+        var targets = OnlineUserService.BuildKickTargets(await Kick(new KickOnlineUserModel(SubA, AllSessions: true)));
 
         Assert.Equal(2, targets.Count);
         var web = targets.Single(t => t.SessionId == "sid-1");
         Assert.Equal(new[] { "webapp", "webapp2" }, web.ClientIds.OrderBy(c => c, StringComparer.Ordinal).ToArray());
-        var app = targets.Single(t => t.SessionId == null);
+        var app = targets.Single(t => t.SessionId == "app:" + SubA);
         Assert.Equal(new[] { "app1" }, app.ClientIds);
     }
 
@@ -584,20 +532,17 @@ public class OnlineUserSessionTests : IAsyncLifetime
     {
         // 门户行的 ClientId 只是占位值，不是真实客户端，不能发 backchannel
         var targets = OnlineUserService.BuildKickTargets(
-            await Kick(new KickOnlineUserModel(SubA, GrantKey: "sso-session:a:sid-1")));
+            await Kick(new KickOnlineUserModel(SubA, "sid-1", OnlineUserConsts.PortalSessionType)));
         Assert.Empty(targets);
     }
 
     async Task<List<PersistedGrant>> Kick(KickOnlineUserModel model)
         => await OnlineUserService.FilterForKick(_db.Context.Set<PersistedGrant>().AsNoTracking(), model).ToListAsync();
 
-    async Task<List<OnlineUserDto>> BuildAsync(
-        TimeSpan? onlineThreshold = null, string? channel = null, bool onlyOnline = false)
-        => await BuildWithAsync(_db, onlineThreshold, channel, onlyOnline);
+    async Task<List<OnlineUserDto>> BuildAsync()
+        => await BuildWithAsync(_db);
 
-    /// <summary>默认 onlyOnline=false：多数用例要检查"闲置但仍有存活行"的用户，需要他们出现在结果里</summary>
-    async Task<List<OnlineUserDto>> BuildWithAsync(
-        SqliteAuthDb db, TimeSpan? onlineThreshold = null, string? channel = null, bool onlyOnline = false)
+    async Task<List<OnlineUserDto>> BuildWithAsync(SqliteAuthDb db)
     {
         var eventBus = StubProxy.Create<IEventBus>((method, args) =>
         {
@@ -613,11 +558,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
             return (false, null);
         });
 
-        return await OnlineUserService.BuildOnlineUsersAsync(
-            db.Context, db.Context, eventBus, Now,
-            onlineThreshold ?? TimeSpan.FromMinutes(OnlineUserConsts.DefaultOnlineThresholdMinutes),
-            channelFilter: channel,
-            onlyOnline: onlyOnline);
+        return await OnlineUserService.BuildOnlineUsersAsync(db.Context, db.Context, eventBus, Now);
     }
 
     public Task InitializeAsync() => SeedAsync();

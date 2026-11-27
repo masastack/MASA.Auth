@@ -58,7 +58,7 @@ public class PersistedGrantStoreSmokeTests : IDisposable
         Key = key,
         Type = type,
         SubjectId = "sub-1",
-        ClientId = "sso-portal",
+        ClientId = "sso_session",
         SessionId = sessionId,
         CreationTime = now,
         Expiration = expiration,
@@ -75,7 +75,7 @@ public class PersistedGrantStoreSmokeTests : IDisposable
 
         var portal = grants.Single(g => g.Type == "sso_session");
         Assert.Equal("sso-session:sub-1:sid-1", portal.Key);
-        Assert.Equal("sso-portal", portal.ClientId);
+        Assert.Equal("sso_session", portal.ClientId);
         Assert.Equal("sid-1", portal.SessionId);
     }
 

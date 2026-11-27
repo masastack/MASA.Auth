@@ -7,29 +7,27 @@ namespace Masa.Auth.Contracts.Admin.Subjects;
 /// 在线用户（按用户分组，每个用户下挂会话明细）。
 /// 会话事实源 = auth.PersistedGrant：客户端会话 = 未过期未消费的 refresh_token 行；
 /// 门户会话 = Type 为 sso_session 的自写行（见 OnlineUserConsts）。
+/// 用户名下只要还有存活会话就会出现在列表里，**不再区分"在线/离线"**：续期时间只是近似的活跃信号，
+/// 据此硬判状态会误导（一直在用的用户被标成离线）。需要看活跃度请读会话的 <see cref="UserSessionDto.LastRenewedAt"/>，
+/// 列表按它倒序（最近续期者在前）。
 /// </summary>
 public record OnlineUserDto(
     Guid UserId,
     string Account,
     string DisplayName,
     string Avatar,
-    bool IsOnline,
     int SessionCount,
     List<UserSessionDto> Sessions);
 
 /// <summary>
-/// 单条会话：Web（SessionId 非空，浏览器 code 流，一个 sid 下可能有多条 ClientId）
-/// 或 App（SessionId 为空，token-only 流）。App 会话按 (SubjectId, ClientId) 聚合：
-/// 单活策略保证同一客户端只有一条存活行，但历史上可能残留已消费的旧行。
+/// Web 按浏览器 sid 和客户端区分，App 每次独立登录有自己的稳定 sid。
 /// </summary>
 public record UserSessionDto(
-    string? SessionId,
+    string SessionId,
     string ClientId,
     string ClientName,
     ClientTypes ClientType,
     string Channel,
-    /// <summary>App 会话对应的 refresh_token 行 Key（踢单条时回传）；Web 会话为空（按 SessionId 踢）</summary>
-    string? GrantKey,
     /// <summary>会话起点：组内 MIN(CreationTime)。IS4 轮换续期复用同一个 RefreshToken 对象、
     /// 落库时沿用原 CreationTime，因此同一续期链上所有行的 CreationTime 恒等于登录时刻——
     /// 这个值就是"本次登录时间"，同族内恒定，不是"窗口起点"。</summary>
@@ -38,37 +36,28 @@ public record UserSessionDto(
     /// IS4 每次 refresh_token 轮换都会给旧行写 ConsumedTime（= 轮换时刻），所以已消费行才是活跃信号；
     /// 从未续期的会话退化为 CreationTime（即登录时刻）。
     /// 注意这不是"最近操作时刻"：误差上界约等于客户端的 AccessTokenLifetime（默认 1 小时）。
-    /// 纯门户行（sso_session）只有登录时刻，不随门户活动刷新。</summary>
-    DateTime LastRenewedAt);
+    /// 纯门户行（sso_session）只有登录时刻，不随门户活动刷新；RefreshTokenUsage=ReUse 的客户端不轮换，同样只有登录时刻。</summary>
+    DateTime LastRenewedAt,
+    /// <summary>门户会话行（PersistedGrant.Type 为 sso_session）：SSO 自写，ClientId 只是占位值、不对应真实客户端。
+    /// 踢这一行 = 删门户会话行并写 sid 水位线，等于踢掉该浏览器的 SSO 登录态。
+    /// 识别门户行请读这个字段，不要比较 ClientId（占位值不是契约）。默认 false 以兼容未带该字段的旧载荷。</summary>
+    bool IsPortal = false)
+{
+    public string? DeviceSummary { get; init; }
+}
 
 /// <summary>
-/// 踢人请求，四级粒度：
-/// GrantKey 非空 = 踢单个 App 登录（单条 refresh_token 行）；
-/// SessionId+ClientId = 踢该浏览器会话下的某客户端（不影响该浏览器的门户登录与其他客户端）；
-/// 仅 SessionId = 踢整个浏览器会话（含门户登录）；
-/// GrantKey/SessionId/ClientId 全部为空 = 踢该用户全部会话（不含 user_consent：授权同意不随踢人撤销）。
-/// ClientId 必须与 SessionId 一起出现，单独传 ClientId 会被拒绝（400），不会退化为踢全部；
-/// GrantKey 已唯一确定一行，同时传 SessionId 同样返回 400（语义冲突）。
+/// 单踢指定会话；全踢必须显式指定 AllSessions，不能省略目标来触发。
 /// </summary>
 public record KickOnlineUserModel(
     string SubjectId,
     string? SessionId = null,
     string? ClientId = null,
-    string? GrantKey = null);
+    bool AllSessions = false);
 
 public class GetOnlineUsersDto : Pagination<GetOnlineUsersDto>
 {
     public string? Search { get; set; }
-
-    /// <summary>渠道过滤：Web / App / null=全部。过滤同时作用于会话明细：
-    /// 返回用户的 Sessions / SessionCount / IsOnline 只统计该渠道的会话，没有该渠道会话的用户不返回</summary>
-    public string? Channel { get; set; }
-
-    /// <summary>只返回在线用户（默认 true）。在线判定 = 会话最近续期时刻晚于 now - 阈值。
-    /// 关掉后返回所有"仍有有效会话"的用户（含已超阈值、IsOnline=false 的闲置会话），
-    /// 用于排查"谁还挂着会话"这类场景。注意 refresh_token 的绝对寿命默认 30 天，
-    /// 关掉后列表规模可能远大于在线人数。</summary>
-    public bool OnlyOnline { get; set; } = true;
 }
 
 /// <summary>

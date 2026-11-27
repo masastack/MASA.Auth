@@ -11,7 +11,8 @@ namespace Masa.Auth.Service.Admin.Tests;
 /// <summary>
 /// 单活 App 会话策略的常量约束。策略对 token-only 的判定是语义的（见 SSO
 /// <c>CustomTokenRequestValidator.RevokeStaleAppSessionsAsync</c>：<c>ValidatedRequest.SessionId</c>
-/// 为空 + 两个显式排除），谓词本身在 SSO 进程内、仓库内无法执行；这里锚定两个排除项常量的
+/// 为空 + 两个显式排除），谓词本身要连库，运行时行为由 Masa.Auth.EntityFrameworkCore.Tests 的
+/// CustomTokenRequestValidatorGrantCleanupTests 对真实库覆盖；这里锚定两个排除项常量的
 /// 字面量——它们若随包升级漂移，排除会静默失效：refresh_token 轮换会被误当新登录（正在续期的
 /// 会话自杀），token-exchange 模拟登录会误杀被模拟用户的真实会话。
 /// </summary>

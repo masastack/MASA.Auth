@@ -271,8 +271,11 @@ public class AuthSeedData
                 AllowedScopes = new List<string> { "openid", "profile" },
                 RedirectUris = new List<string> { $"{uiDomainPair.Value}/signin-oidc" },
                 PostLogoutRedirectUris = new List<string> { $"{uiDomainPair.Value}/signout-callback-oidc" },
-                FrontChannelLogoutUri = $"{uiDomainPair.Value}/account/frontchannellogout",
-                BackChannelLogoutUri = $"{uiDomainPair.Value}/account/backchannellogout",
+                // 不再播种 FrontChannelLogoutUri / BackChannelLogoutUri：
+                // 它们过去指向 {ui}/account/frontchannellogout 与 {ui}/account/backchannellogout，
+                // 但这些前端是 nginx 托管的 WASM 静态站点，没有任何服务端路由能接收，
+                // 填了只会让 IS4 去 POST 一个不存在的地址（并在登出页渲染一个 404 的 iframe），还会误导排查。
+                // "被踢即下线"走 SSO 的 /session/status 探测心跳（见 online-user-kick_plan.md §9.2），不依赖客户端登记登出地址。
                 LogoUri = clientDefaultLogoUrl
             };
 

@@ -39,7 +39,7 @@ public class OnlineUserKickFlowTests : IDisposable
             // 浏览器 sid-1：两个客户端 + 门户行
             Grant("rt-a1", "refresh_token", "webapp", "sid-1"),
             Grant("rt-a3", "refresh_token", "webapp2", "sid-1"),
-            Grant("sso-session:a:sid-1", OnlineUserConsts.PortalSessionType, "sso-portal", "sid-1"),
+            Grant("sso-session:a:sid-1", OnlineUserConsts.PortalSessionType, OnlineUserConsts.PortalSessionType, "sid-1"),
             // App（无 sid）
             Grant("rt-a4", "refresh_token", "app1", null),
             // 授权同意：踢人不删
@@ -52,16 +52,31 @@ public class OnlineUserKickFlowTests : IDisposable
     {
         var redis = new RedisRecorder(_db);
 
-        var result = await KickAsync(new KickOnlineUserModel(Sub), redis);
+        var result = await KickAsync(new KickOnlineUserModel(Sub, AllSessions: true), redis);
 
         // 踢全部：sub 水位线 + Stream 通知
         Assert.Equal(new[] { "StringSetAsync", "StreamAddAsync" }, redis.Calls);
+        Assert.Contains(KickWatermark.GenerationKey(Sub), redis.StringSetKeys);
         // 两次 Redis 写入发生时，行都还在
         Assert.All(redis.RowsAtCall, n => Assert.Equal(SeededRowCount, n));
         // 最终只剩 user_consent
         Assert.Equal(1, CountRows());
         var ok = Assert.IsType<Ok<KickOnlineUserResultDto>>(result);
         Assert.Equal(4, ok.Value!.RemovedGrants);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KickClient_PreservesPortalAndSiblingAndMarksEvenOnRetry(bool retry)
+    {
+        var model = new KickOnlineUserModel(Sub, "sid-1", "webapp");
+        if (retry) await KickAsync(model, new RedisRecorder(_db));
+        var recorder = new RedisRecorder(_db);
+        await KickAsync(model, recorder);
+        Assert.Equal(OnlineUserConsts.RevokedClientSessionKey(Sub, "sid-1", "webapp"), Assert.Single(recorder.StringSetKeys));
+        Assert.Equal(4, CountRows());
+        Assert.False(await _db.Context.Set<PersistedGrant>().AnyAsync(g => g.Key == "rt-a1"));
     }
 
     [Theory]

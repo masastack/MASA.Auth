@@ -54,6 +54,7 @@ public class AuthenticationExternalHandler : IAuthenticationExternalHandler
                 IdentityProvider = scheme,
                 AdditionalClaims = additionalLocalClaims
             };
+            await OnlineUser.LoginRevocation.BindLoginGenerationAsync(httpContext, isuser);
             await httpContext.SignInAsync(isuser, localSignInProps);
             await httpContext.SingOutExternalAsync();
 
