@@ -1,6 +1,8 @@
 // Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
+using LegacyImpersonationConsts = Masa.Auth.Contracts.Admin.Infrastructure.Constants.LegacyImpersonationConsts;
+
 namespace Masa.Auth.Web.Sso.Global;
 
 /// <summary>
@@ -28,6 +30,12 @@ public static class SsoErrorCodes
 
     public const string MUST_PROVIDER_PHONE_NUMBER_AND_SP_TOKEN = "MustProviderPhoneNumberAndSpToken";
     public const string PHONE_NUMBER_USER_NOT_EXIST = "PhoneNumberUserNotExist";
+
+    // ---- 旧版 grant_type=impersonation（已过时） ----
+    [Obsolete(LegacyImpersonationConsts.ObsoleteMessage)]
+    public const string MUST_PROVIDER_IMPERSONATION_TOKEN = "MustProviderImpersonationToken";
+    [Obsolete(LegacyImpersonationConsts.ObsoleteMessage)]
+    public const string IMPERSONATED_USER_NOT_EXIST = "ImpersonatedUserNotExist";
 
     // ---- RFC 7523 域身份断言（grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer） ----
     public const string DOMAIN_ASSERTION_CLIENT_REQUIRED = "DomainAssertionClientRequired";

@@ -13,6 +13,8 @@
   "MustProviderCodeOrIdToken": "Необходимо указать code или idToken",
   "MustProviderPhoneNumberAndSpToken": "Необходимо указать номер телефона и SpToken",
   "PhoneNumberUserNotExist": "Пользователь {0} не существует",
+  "MustProviderImpersonationToken": "Необходимо указать impersonationToken",
+  "ImpersonatedUserNotExist": "Имитируемый пользователь не существует",
   "DomainAssertionClientRequired": "Утверждение доменного удостоверения должно выполняться аутентифицированным клиентом",
   "DomainAssertionInvalid": "Утверждение доменного удостоверения недействительно или истекло",
   "DomainAssertionReplayed": "Утверждение доменного удостоверения уже было использовано",

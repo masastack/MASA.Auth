@@ -13,6 +13,8 @@
   "MustProviderCodeOrIdToken": "must provider code or idToken",
   "MustProviderPhoneNumberAndSpToken": "Must provide phone number and spToken",
   "PhoneNumberUserNotExist": "User {0} does not exist",
+  "MustProviderImpersonationToken": "Must provide impersonationToken",
+  "ImpersonatedUserNotExist": "Impersonated user does not exist",
   "DomainAssertionClientRequired": "Domain identity assertion must be issued by an authenticated client",
   "DomainAssertionInvalid": "Domain identity assertion is invalid or expired",
   "DomainAssertionReplayed": "Domain identity assertion has already been used",
