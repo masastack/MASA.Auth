@@ -168,6 +168,10 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
     .AddExtensionGrantValidator<LocalPhoneNumberGrantValidator>()
     .AddExtensionGrantValidator<ThirdPartyIdpGrantValidator>()
     .AddExtensionGrantValidator<LdapGrantValidator>()
+    // 旧版 grant_type=impersonation（已过时）
+#pragma warning disable CS0618
+    .AddExtensionGrantValidator<ImpersonationGrantValidator>()
+#pragma warning restore CS0618
     // RFC 7523 JWT Bearer 域身份断言
     .AddExtensionGrantValidator<JwtBearerAssertionGrantValidator>()
     // RFC 8693 token exchange 模拟登录

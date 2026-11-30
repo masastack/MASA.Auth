@@ -98,6 +98,10 @@ public static class UserFriendlyExceptionCodes
     public const string THIRDPARTYUSER_BIND_EXIST = "ThirdPartyUserBindExist";
     public const string WEBHOOK_NOT_EXIST = "WebhookNotExist";
 
+    /// <summary>旧版模拟登录：票据不存在或已过期。</summary>
+    [Obsolete(LegacyImpersonationConsts.ObsoleteMessage)]
+    public const string IMPERSONATION_TOKEN_ERROR_MESSAGE = "ImpersonationTokenErrorMessage";
+
     /// <summary>模拟登录代理端点：调用者未持有 api.user.impersonate 权限（fail-closed）。</summary>
     public const string IMPERSONATION_NOT_AUTHORIZED = "ImpersonationNotAuthorized";
 

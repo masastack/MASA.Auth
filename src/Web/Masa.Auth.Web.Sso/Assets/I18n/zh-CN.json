@@ -13,6 +13,8 @@
   "MustProviderCodeOrIdToken": "必须提供code或idToken",
   "MustProviderPhoneNumberAndSpToken": "必须提供手机号和SpToken",
   "PhoneNumberUserNotExist": "用户{0}不存在",
+  "MustProviderImpersonationToken": "必须提供impersonationToken",
+  "ImpersonatedUserNotExist": "被模拟登录的用户不存在",
   "DomainAssertionClientRequired": "域身份断言必须由已认证的客户端发起",
   "DomainAssertionInvalid": "域身份断言无效或已过期",
   "DomainAssertionReplayed": "域身份断言已被使用",

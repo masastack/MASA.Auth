@@ -9,8 +9,8 @@ namespace Masa.Auth.Web.Sso.Tests;
 /// <summary>管理界面 grant 勾选列表须包含 RFC 7523/8693 等规范 grant。</summary>
 public class ClientAuthenticationGrantTypeTests
 {
-    /// <summary>已下线的自定义 grant impersonation。</summary>
-    const string RetiredImpersonationGrant = "impersonation";
+    /// <summary>已过时的旧版 grant impersonation，仅为兼容老项目保留。</summary>
+    const string LegacyImpersonationGrant = "impersonation";
 
     static List<string> GrantTypeIds() => new ClientAuthenticationDto().GrantTypes.Select(g => g.Id).ToList();
 
@@ -27,25 +27,25 @@ public class ClientAuthenticationGrantTypeTests
     }
 
     [Fact]
-    public void Retired_impersonation_grant_is_no_longer_selectable()
+    public void Legacy_impersonation_grant_is_still_listed_so_existing_clients_keep_it()
     {
-        Assert.DoesNotContain(RetiredImpersonationGrant, GrantTypeIds());
+        Assert.Contains(LegacyImpersonationGrant, GrantTypeIds());
     }
 
     [Fact]
-    public void Saving_a_client_that_still_lists_the_retired_grant_drops_it_and_keeps_the_rest()
+    public void Saving_a_client_that_lists_the_legacy_grant_keeps_it_and_the_rest()
     {
         var dto = new ClientAuthenticationDto();
 
         dto.AllowedGrantTypes = new List<string>
         {
-            RetiredImpersonationGrant,
+            LegacyImpersonationGrant,
             "ldap",
             SdkGrantType.TOKEN_EXCHANGE
         };
 
         var saved = dto.AllowedGrantTypes;
-        Assert.DoesNotContain(RetiredImpersonationGrant, saved);
+        Assert.Contains(LegacyImpersonationGrant, saved);
         Assert.Contains("ldap", saved);
         Assert.Contains(SdkGrantType.TOKEN_EXCHANGE, saved);
     }
