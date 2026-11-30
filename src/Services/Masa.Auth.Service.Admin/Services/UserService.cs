@@ -427,6 +427,27 @@ public class UserService : ServiceBase
         await eventBus.PublishAsync(command);
     }
 
+    /// <summary>旧版模拟登录取票（已过时）：返回 10 分钟有效的随机票据；只要求登录，不校验权限。</summary>
+    [RoutePattern("impersonate", StartWithBaseUri = true, HttpMethod = "Post")]
+    [Obsolete(LegacyImpersonationConsts.ObsoleteMessage)]
+    public async Task<ImpersonateOutput> ImpersonateAsync(IEventBus eventBus, [FromBody] ImpersonateInput input)
+    {
+        var command = new ImpersonateUserCommand(input.UserId, false);
+        await eventBus.PublishAsync(command);
+        return command.Result;
+    }
+
+    /// <summary>旧版模拟登录读票（已过时）：供 SSO 的 impersonation 授权校验器调用，匿名可访问；票据用后不作废。</summary>
+    [AllowAnonymous]
+    [RoutePattern("impersonate", StartWithBaseUri = true, HttpMethod = "Get")]
+    [Obsolete(LegacyImpersonationConsts.ObsoleteMessage)]
+    public async Task<ImpersonationCacheItem> GetImpersonatedAsync([FromServices] IEventBus eventBus, [FromQuery] string impersonationToken)
+    {
+        var query = new ImpersonatedUserQuery(impersonationToken);
+        await eventBus.PublishAsync(query);
+        return query.Result;
+    }
+
     [RoutePattern("account/delete", StartWithBaseUri = true, HttpMethod = "Post")]
     public async Task DeleteAccountAsync([FromServices] IEventBus eventBus, [FromBody] DeleteAccountModel model)
     {
