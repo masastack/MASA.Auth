@@ -219,8 +219,9 @@ public class LegacyImpersonationTests
         return new CommandHandler(
             null!, null!, null!, null!, null!,
             cache.Client,
-            null!, null!, null!, null!, null!, null!, null!, null!, null!,
+            null!, null!, null!, null!, null!, null!,
             userContext,
+            null!,
             null!);
     }
 

@@ -1,6 +1,8 @@
 ﻿// Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
+using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
+
 namespace Masa.Auth.Web.Sso.Infrastructure.Services;
 
 /// <summary>
@@ -56,7 +58,9 @@ public class ClientUserSession : DefaultUserSession
             var sessionId = await GetSessionIdAsync();
             if (!string.IsNullOrEmpty(sessionId))
             {
-                await _distributedCacheClient.SetAsync(sessionId, clientIds, Properties?.ExpiresUtc ?? DateTimeOffset.Now.AddDays(30));
+                // 没有 Properties.ExpiresUtc 时退回 Cookie 最长寿命：与门户行、水位线 TTL 取同一个常量（OnlineUserConsts.SsoCookieMaxLifetime）
+                await _distributedCacheClient.SetAsync(sessionId, clientIds,
+                    Properties?.ExpiresUtc ?? DateTimeOffset.Now.Add(OnlineUserConsts.SsoCookieMaxLifetime));
             }
 
             await base.AddClientIdAsync(clientId);

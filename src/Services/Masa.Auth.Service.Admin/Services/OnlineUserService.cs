@@ -2,7 +2,6 @@
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
 using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
-using StackExchange.Redis;
 
 namespace Masa.Auth.Service.Admin.Services;
 
@@ -14,7 +13,8 @@ namespace Masa.Auth.Service.Admin.Services;
 /// 只按"最近续期"=组内 MAX(COALESCE(ConsumedTime, CreationTime)) 倒序——IS4 轮换续期复用同一个
 /// RefreshToken 对象、沿用原 CreationTime 落库，因此 CreationTime 恒等于登录时刻，
 /// 真正的续期时间写在已消费旧行的 ConsumedTime 上（详见 BuildOnlineUsersAsync）。
-/// 踢人 = 直接删行 + 水位线 + Stream 通知 SSO 发 backchannel。
+/// 踢人 = 直接删行 + 水位线 + Stream 通知 SSO 发 backchannel；编排在 <see cref="UserKickDomainService"/>，
+/// 本类保留请求校验、授权、审计和"哪些行属于这次踢人"等纯函数（<see cref="FilterForKick"/> 等）。
 /// </summary>
 public class OnlineUserService : ServiceBase
 {
@@ -29,7 +29,9 @@ public class OnlineUserService : ServiceBase
     {
         // 鉴权一律用处理方法上的特性，不要依赖 RouteHandlerBuilder：Masa 只在 AutoMapRoute 里读取它，
         // 而 Program.cs 开了 DisableAutoMapRoute，显式的 MapGet/MapPost 完全不会应用它（实测 endpoint 元数据里没有授权信息）。
-        //   [Authorize]       = 仅需登录（列表 / 会话查询，与其他列表接口的口径一致）
+        //   [Authorize]       = 仅需登录（列表 / 会话查询，与其他列表接口的口径一致）。
+        //                       所以会话明细里的设备、客户端和登录 IP（UserSessionDto.LoginIp，个人信息）任何登录用户都能读到；
+        //                       已确认不新增"查看在线用户"权限，这一点写在 docs/sso-online-user-kick.md
         //   [MasaAuthorize]   = 登录 + 权限码（踢人，与 TeamService.CreateAsync 同一套机制）
         MapGet(GetListAsync);
         MapGet(GetSessionsAsync, "{subjectId}/sessions");
@@ -108,7 +110,7 @@ public class OnlineUserService : ServiceBase
     ///
     /// 不判定"在线/离线"：有存活会话的用户都返回，按存活会话的最近续期倒序（只用于排序与展示活跃度）。
     ///
-    /// 已知限制（见 online-user-kick_plan.md）：客户端配置 RefreshTokenUsage=ReUse 时不轮换、
+    /// 已知限制（见 docs/sso-online-user-kick.md 的"取舍与已知限制"）：客户端配置 RefreshTokenUsage=ReUse 时不轮换、
     /// 不产生 ConsumedTime，活跃时间退化为登录时刻；纯门户用户（无 offline_access）同理。
     /// </summary>
     internal static async Task<List<OnlineUserDto>> BuildOnlineUsersAsync(
@@ -197,6 +199,8 @@ public class OnlineUserService : ServiceBase
                     return null;
                 }
 
+                // Description 里的设备标签与登录 IP 拆开（格式与解析规则见 DeviceDescription；存量行没有 IP，LoginIp 为 null）
+                var (deviceLabel, loginIp) = DeviceDescription.Parse(alive.Description);
                 return new UserSessionDto(
                     alive.SessionId,
                     alive.ClientId,
@@ -207,8 +211,8 @@ public class OnlineUserService : ServiceBase
                     g.Max(x => x.ConsumedTime ?? x.CreationTime),
                     alive.IsPortal)
                 {
-                    DeviceSummary = alive.Description?.StartsWith(OnlineUserConsts.DeviceDescriptionPrefix, StringComparison.Ordinal) == true
-                        ? alive.Description[OnlineUserConsts.DeviceDescriptionPrefix.Length..] : null
+                    DeviceSummary = deviceLabel,
+                    LoginIp = loginIp
                 };
             })
             .Where(s => s != null)
@@ -270,14 +274,16 @@ public class OnlineUserService : ServiceBase
     #region Kick
 
     /// <summary>
-    /// 强制下线：写水位线、Stream 通知 SSO 发 backchannel，最后删除会话行。
+    /// 强制下线。端点负责请求校验、授权（<c>[MasaAuthorize]</c>）和审计，编排（快照、水位线、Stream 通知、删行）
+    /// 在 <see cref="UserKickDomainService"/>，账号停用、改密等触发点共用同一份。
+    /// 审计只记在这里：只有管理员手动强制下线是"一个人做出了踢人决定"，操作人一定存在；
+    /// 账号变更连带的下线是那些操作的后果，由它们自己的审计覆盖。
     /// </summary>
     [MasaAuthorize]
     public async Task<IResult> KickUserAsync(
         [FromBody] KickOnlineUserModel model,
+        [FromServices] UserKickDomainService kickService,
         [FromServices] IEventBus eventBus,
-        [FromServices] AuthDbContext dbContext,
-        [FromServices] IConnectionMultiplexer mux,
         [FromServices] OperaterProvider operaterProvider,
         [FromServices] IUserContext userContext,
         [FromServices] ILogger<OnlineUserService> logger)
@@ -285,88 +291,26 @@ public class OnlineUserService : ServiceBase
         var invalid = ValidateKick(model);
         if (invalid != null) return Results.BadRequest(invalid);
 
-        // DB 与 Redis 无法放进同一事务，所以用顺序换可重试性：
-        //   快照 → ①水位线 → ②Stream 通知 → ③删行（最后一步）。
-        // Redis 两步都是幂等的，失败发生在删行之前时 DB 毫无变化，管理员直接重试即可完整重做；
-        // 若反过来先删行，Redis 一旦失败，行已删除，重试时快照为空——sid 水位线与 backchannel 目标都无从重建，
-        // 门户 Cookie 与客户端登出就永久丢了。删行失败（极少见）则 Redis 侧已生效，重试会补删并重发通知（客户端处理重复的 logout_token 天然幂等）。
-        //
-        // 快照用于通知目标及全踢清理。即使旧链在删除后才落库，继承的旧版本也不能再用于续签。
-        var grants = await FilterForKick(dbContext.Set<PersistedGrant>(), model).AsNoTracking().ToListAsync();
+        var result = await kickService.KickAsync(model);
 
-        // 1. 水位线（Admin 同步写，cookie 拦截不依赖 SSO 在线）
-        var db = mux.GetDatabase();
-        var kickedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
-        var watermarkTtl = TimeSpan.FromDays(OnlineUserConsts.KickedAtKeyTtlDays);
-        if (IsKickAll(model))
-        {
-            // 无条件写（即便没有匹配到任何行）：上线前登录的浏览器没有 sso_session 行，
-            // sub 水位线是让这些旧 Cookie 失效的唯一手段
-            // Atomic replacement; never expire or reuse an older login generation.
-            await db.StringSetAsync(KickWatermark.GenerationKey(model.SubjectId), Guid.NewGuid().ToString("N"));
-        }
-        foreach (var sid in GetWatermarkSessionIds(model, grants))
-        {
-            await db.StringSetAsync(OnlineUserConsts.KickedAtSessionKey(sid), kickedAtMs,
-                OnlineUserConsts.IsAppSession(sid) ? (TimeSpan?)null : watermarkTtl);
-        }
-
-        // A validated/in-flight grant may already be absent from the snapshot. The target
-        // tuple is fully scoped, so persist its marker even on an empty snapshot or retry.
-        if (!string.IsNullOrEmpty(model.SessionId) && !string.IsNullOrEmpty(model.ClientId))
-        {
-            await db.StringSetAsync(OnlineUserConsts.RevokedClientSessionKey(model.SubjectId, model.SessionId, model.ClientId),
-                kickedAtMs, watermarkTtl);
-        }
-
-        // 2. Stream 通知 SSO 发 backchannel（SSO 不在线时消息滞留，恢复后补发）。
-        // 按被删行的 sid 拆分目标：每个浏览器会话各发一次带 sid 的 logout_token，
-        // 满足开启 BackChannelLogoutSessionRequired 的客户端（IS4 默认开启）对 sid 的强制要求
-        var targets = BuildKickTargets(grants);
-        var clientIds = targets.SelectMany(t => t.ClientIds).Distinct().ToList();
-        var operatorId = userContext.GetUserId<Guid>();
-        if (targets.Count > 0)
-        {
-            var message = JsonSerializer.Serialize(
-                new KickRequestMessage(model.SubjectId, targets, operatorId, DateTime.UtcNow));
-            await db.StreamAddAsync(
-                OnlineUserConsts.KickRequestStream,
-                "message",
-                message,
-                maxLength: OnlineUserConsts.KickRequestStreamMaxLength,
-                useApproximateMaxLength: true);
-        }
-
-        // 3. 删行（AuthDbContext 与 SSO 同表，删行即生效——踢人后 refresh 返回 invalid_grant）
-        var removal = FilterForKick(dbContext.Set<PersistedGrant>(), model);
-        var removedCount = 0;
-        if (IsKickAll(model))
-        {
-            // Don't delete a genuine new login that already bound the replacement generation.
-            // A late write by an old refresh is inert because it retains the old generation.
-            foreach (var keys in grants.Select(g => g.Key).Chunk(1000))
-                removedCount += await removal.Where(g => keys.Contains(g.Key)).ExecuteDeleteAsync();
-        }
-        else removedCount = await removal.ExecuteDeleteAsync();
-
-        // 4. 审计（失败不阻断踢人）
+        // 审计（失败不阻断踢人）：踢人已经生效，审计写不进去只记错误日志
         try
         {
-            var operatorModel = await operaterProvider.GetUserAsync(operatorId);
-            var description = BuildKickDescription(model, operatorModel?.DisplayName, removedCount, clientIds);
+            var operatorId = userContext.GetUserId<Guid>();
+            // 取名口径与 OperationLogRepository.AddDefaultAsync 一致；审计行要求姓名非空，取不到就落用户 Id，也比整条审计丢掉强
+            var operatorName = (await operaterProvider.GetUserAsync(operatorId))?.RealDisplayName;
             await eventBus.PublishAsync(new AddOperationLogCommand(
-                operatorId, operatorModel?.DisplayName ?? string.Empty,
-                OperationTypes.SignOut, DateTime.UtcNow, description, null));
+                operatorId,
+                string.IsNullOrEmpty(operatorName) ? operatorId.ToString() : operatorName,
+                OperationTypes.SignOut, DateTime.UtcNow,
+                BuildKickDescription(model, result.RemovedGrants, result.ClientIds), null));
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to write kick audit log for subject {SubjectId}", model.SubjectId);
         }
 
-        // RemovedGrants 是**删除的 grant 行数**，不等于界面上的"会话数"：包含已消费的轮换旧行
-        // 与 authorization_code 等非会话行；也不含 user_consent（踢全部时保留）。
-        // 为 0 不代表失败——水位线与通知仍然已生效（例如用户只有门户 Cookie 而没有任何 grant 行）。
-        return Results.Ok(new KickOnlineUserResultDto(removedCount, clientIds));
+        return Results.Ok(result);
     }
 
     /// <summary>请求合法性：返回 null 表示通过，否则为 400 的错误信息</summary>
@@ -413,9 +357,7 @@ public class OnlineUserService : ServiceBase
     internal static List<string> GetWatermarkSessionIds(KickOnlineUserModel model, IEnumerable<PersistedGrant> deleted)
     {
         if (IsKickAll(model))
-        {
             return new List<string>();
-        }
 
         if (OnlineUserConsts.IsAppSession(model.SessionId) && string.IsNullOrEmpty(model.ClientId))
             return new List<string> { model.SessionId! }; // retries / an in-flight rotation can have an empty snapshot
@@ -444,15 +386,17 @@ public class OnlineUserService : ServiceBase
             .ToList();
     }
 
-    private static string BuildKickDescription(
-        KickOnlineUserModel model, string? operatorName, int removedCount, List<string> clientIds)
+    /// <summary>
+    /// 审计描述：下线了谁的哪一类会话、移除多少条授权记录、涉及哪些客户端。操作人在审计行自己的操作人列里，这里不重复。
+    /// </summary>
+    internal static string BuildKickDescription(KickOnlineUserModel model, int removedCount, List<string> clientIds)
     {
         var scope = OnlineUserConsts.IsAppSession(model.SessionId) ? "单个 App 登录会话"
             : !string.IsNullOrEmpty(model.SessionId)
                 ? string.IsNullOrEmpty(model.ClientId) ? "浏览器会话" : "浏览器会话中的单个客户端"
                 : "全部会话";
         var clients = clientIds.Count > 0 ? $"（{string.Join(",", clientIds)}）" : string.Empty;
-        return $"管理员 {operatorName ?? "未知"} 强制下线用户 {model.SubjectId} 的{scope}，移除 {removedCount} 条授权记录{clients}";
+        return $"管理员强制下线：用户 {model.SubjectId} 的{scope}已下线，移除 {removedCount} 条授权记录{clients}";
     }
 
     #endregion

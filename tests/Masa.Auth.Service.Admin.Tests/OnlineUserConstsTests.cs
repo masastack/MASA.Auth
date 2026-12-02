@@ -13,14 +13,8 @@ namespace Masa.Auth.Service.Admin.Tests;
 /// </summary>
 public class OnlineUserConstsTests
 {
-    [Fact]
-    public void CookieDependentLifetimes_ShareOneSource()
-    {
-        // 水位线 TTL 若短于 Cookie 寿命，被踢用户的旧 Cookie 会在水位线过期后重新生效；
-        // 门户行 TTL 短于 Cookie 寿命则会让仍有效的门户会话提前被清理
-        Assert.Equal(OnlineUserConsts.SsoCookieMaxLifetimeDays, OnlineUserConsts.KickedAtKeyTtlDays);
-        Assert.Equal(OnlineUserConsts.SsoCookieMaxLifetimeDays, OnlineUserConsts.PortalSessionLifetimeDays);
-    }
+    // Cookie / 门户行 / 水位线三个时长的联动不在这个文件：它们是 OnlineUserConsts 里同一处常量（SsoCookieMaxLifetime）
+    // 与库里客户端寿命推导出来的，见 SessionLifetimeTests
 
     [Fact]
     public void PortalRowColumns_FitPersistedGrantColumnLimits()

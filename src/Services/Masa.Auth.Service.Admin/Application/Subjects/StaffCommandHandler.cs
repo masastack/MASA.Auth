@@ -16,6 +16,7 @@ public class StaffCommandHandler
     readonly LdapDomainService _ldapDomainService;
     readonly UserDomainService _userDomainService;
     readonly AuthDbContext _authDbContext;
+    readonly UserKickDomainService _userKickDomainService;
 
     public StaffCommandHandler(
         IStaffRepository staffRepository,
@@ -28,7 +29,8 @@ public class StaffCommandHandler
         ILdapIdpRepository ldapIdpRepository,
         LdapDomainService ldapDomainService,
         UserDomainService userDomainService,
-        AuthDbContext authDbContext)
+        AuthDbContext authDbContext,
+        UserKickDomainService userKickDomainService)
     {
         _staffRepository = staffRepository;
         _staffDomainService = staffDomainService;
@@ -41,6 +43,7 @@ public class StaffCommandHandler
         _ldapDomainService = ldapDomainService;
         _userDomainService = userDomainService;
         _authDbContext = authDbContext;
+        _userKickDomainService = userKickDomainService;
     }
 
     [EventHandler(1)]
@@ -398,6 +401,12 @@ public class StaffCommandHandler
                     if (hasBasicInfoChanged || isLdapUserEnabled != isAuthUserEnabled)
                     {
                         await _userDomainService.UpdateAsync(tpu.User);
+                    }
+
+                    // AD 里停用了此前启用的账号：落库之后踢掉其全部会话
+                    if (isAuthUserEnabled && !isLdapUserEnabled)
+                    {
+                        await _userKickDomainService.KickAllBestEffortAsync(tpu.User.Id);
                     }
                 }
                 //else

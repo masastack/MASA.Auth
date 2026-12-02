@@ -9,6 +9,7 @@ namespace Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 /// 踢人水位线在 SSO 侧的接线：
 /// - 注册 <see cref="IKickWatermarkReader"/>：访问令牌侧（<c>UserProfileService.IsActiveAsync</c>）读水位线用，
 ///   与 Cookie 侧是同一份 Redis 数据；
+/// - 注册 <see cref="IKickWatermarkWriter"/> 与 <see cref="ILogoutSessionTerminator"/>：用户主动登出时写 sid 水位线并删该会话的 grant；
 /// - 把水位线挂到门户 Cookie 的校验管道上。
 ///
 /// 为什么 Cookie 这一半用 PostConfigure 而不是 <c>AddCookie</c>：IS4 用
@@ -21,6 +22,9 @@ public static class SsoKickWatermarkExtensions
     public static IServiceCollection AddSsoKickWatermark(this IServiceCollection services)
     {
         services.AddSingleton<IKickWatermarkReader, RedisKickWatermarkReader>();
+        services.AddSingleton<IKickWatermarkWriter, RedisKickWatermarkWriter>();
+        // Scoped：依赖随请求作用域的 PersistedGrantDbContext
+        services.AddScoped<ILogoutSessionTerminator, LogoutSessionTerminator>();
 
         services.PostConfigure<CookieAuthenticationOptions>(
             IdentityServerConstants.DefaultCookieAuthenticationScheme, options =>

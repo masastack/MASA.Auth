@@ -40,7 +40,7 @@
 		<PackageReference Include="Masa.Contrib.Service.MinimalAPIs" />
 		<PackageReference Include="Masa.Utils.Ldap.Novell" />
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
-		<!--Reference 客户端 opaque AT 的 introspection 校验（踢人删行后即 401，见 plan 文档 §7/§8）-->
+		<!--Reference 客户端 opaque AT 的 introspection 校验（踢人删行后即 401，见 docs/sso-online-user-kick.md 第 6 节）-->
 		<PackageReference Include="Duende.AspNetCore.Authentication.OAuth2Introspection" />
 		<PackageReference Include="Masa.Contrib.Globalization.I18n.AspNetCore" />
 		<PackageReference Include="Microsoft.VisualStudio.Azure.Containers.Tools.Targets" />
@@ -59,7 +59,8 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<!--会话分组/踢人粒度的单测需要访问 internal 成员（BuildOnlineUsersAsync / FilterForKick）-->
+		<!--会话分组/踢人粒度的单测需要访问 internal 成员（BuildOnlineUsersAsync / FilterForKick）；
+		    权限目录与播种器（Infrastructure/Seeding）也是 internal，目录不变量和播种幂等的单测同样需要-->
 		<InternalsVisibleTo Include="Masa.Auth.Service.Admin.Tests" />
 	</ItemGroup>
 

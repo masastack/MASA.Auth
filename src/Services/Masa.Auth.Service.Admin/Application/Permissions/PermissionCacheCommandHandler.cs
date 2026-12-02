@@ -48,17 +48,6 @@ public class PermissionCacheCommandHandler
         await _cacheClient.SetAsync(CacheKey.AllPermissionKey(), allPermissions);
     }
 
-    [EventHandler(99)]
-    public async Task SeedPermissionsAsync(SeedPermissionsCommand seedPermissionsCommand)
-    {
-        //批量写入：单条 SetAsync = SET+PUB 两次串行往返，N 条权限同步时开销显著；SetListAsync 一次脚本完成
-        var keyValues = seedPermissionsCommand.Permissions.ToDictionary(
-            permission => permission.Id.ToString(),
-            permission => (CachePermission?)permission.Adapt<CachePermission>());
-        await _cacheClient.SetListAsync(keyValues);
-        await _cacheClient.SetAsync(CacheKey.AllPermissionKey(), keyValues.Values.ToList());
-    }
-
     [EventHandler]
     public async Task SyncPermissionsRedisAsync(SyncPermissionRedisCommand command)
     {

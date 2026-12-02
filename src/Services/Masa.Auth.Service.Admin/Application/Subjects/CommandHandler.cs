@@ -19,6 +19,7 @@ public class CommandHandler
     private readonly RoleDomainService _roleDomainService;
     private readonly IUserContext _userContext;
     private readonly IPasswordRuleProvider _passwordRuleProvider;
+    private readonly UserKickDomainService _userKickDomainService;
 
     public CommandHandler(
         IUserRepository userRepository,
@@ -34,7 +35,8 @@ public class CommandHandler
         IUnitOfWork unitOfWork,
         RoleDomainService roleDomainService,
         IUserContext userContext,
-        IPasswordRuleProvider passwordRuleProvider)
+        IPasswordRuleProvider passwordRuleProvider,
+        UserKickDomainService userKickDomainService)
     {
         _userRepository = userRepository;
         _autoCompleteClient = autoCompleteClient;
@@ -50,6 +52,7 @@ public class CommandHandler
         _roleDomainService = roleDomainService;
         _userContext = userContext;
         _passwordRuleProvider = passwordRuleProvider;
+        _userKickDomainService = userKickDomainService;
     }
 
     #region User
@@ -120,6 +123,9 @@ public class CommandHandler
     {
         var userDto = command.User;
         var user = await CheckUserExistAsync(userDto.Id);
+        //这个接口同时承担“改资料”和“启停”：只有 Enabled 由 true 变 false 才踢人，
+        //资料编辑（包括对已停用账号再次保存）不能误踢，重新启用也不会恢复旧会话（水位线已把它们作废）
+        var wasEnabled = user.Enabled;
         user.Update(userDto.Account, userDto.Name, userDto.DisplayName, userDto.Avatar, userDto.IdCard, userDto.CompanyName, userDto.PhoneNumber, userDto.Landline, userDto.Email, userDto.Address, userDto.Department, userDto.Position, userDto.Gender);
         if (userDto.Enabled)
         {
@@ -131,6 +137,10 @@ public class CommandHandler
         }
         await _userDomainService.UpdateAsync(user);
         command.Result = user;
+        if (wasEnabled && !user.Enabled)
+        {
+            await _userKickDomainService.KickAllBestEffortAsync(user.Id);
+        }
     }
 
     [EventHandler(1)]
@@ -142,6 +152,7 @@ public class CommandHandler
         }
 
         await _userDomainService.RemoveAsync(command.User.Id);
+        await _userKickDomainService.KickAllBestEffortAsync(command.User.Id);
     }
 
     [EventHandler(1)]
@@ -166,6 +177,9 @@ public class CommandHandler
         var user = await CheckUserExistAsync(userDto.Id);
         user.UpdatePassword(userDto.Password);
         await _userRepository.UpdateAsync(user);
+        //先把新密码落库再踢人：踢人失败不回滚改密，但踢人动作必须发生在改密生效之后
+        await _unitOfWork.SaveChangesAsync();
+        await _userKickDomainService.KickAllBestEffortAsync(user.Id);
     }
 
     [EventHandler]
@@ -179,6 +193,8 @@ public class CommandHandler
         }
         user.UpdatePassword(userModel.NewPassword);
         await _userRepository.UpdateAsync(user);
+        //本人改密（已登录并验证了旧密码）有意不处理会话，取舍见 docs/sso-online-user-kick.md 第 2、8 节；
+        //管理员重置、找回密码才会把该账号的会话全部下线
     }
 
     [EventHandler(1)]
@@ -408,9 +424,14 @@ public class CommandHandler
         if (user is null)
             throw new UserFriendlyException(UserFriendlyExceptionCodes.ACCOUNT_NOT_EXIST, userModel.Account);
 
+        var wasEnabled = user.Enabled;
         user.Disable();
         await _userDomainService.UpdateAsync(user);
         command.Result = true;
+        if (wasEnabled)
+        {
+            await _userKickDomainService.KickAllBestEffortAsync(user.Id);
+        }
     }
 
     [EventHandler(1)]
@@ -470,9 +491,13 @@ public class CommandHandler
         var user = await _userRepository.GetByVoucherAsync(command.Voucher);
         user.UpdatePassword(command.Password);
         await _userRepository.UpdateAsync(user);
+        await _unitOfWork.SaveChangesAsync();
 
         // clear lockout — user may have locked themselves out before resetting password
         await _distributedCacheClient.RemoveAsync<CacheLogin>(CacheKey.AccountLoginKey(user.Account));
+
+        //找回密码意味着旧凭据可能已经泄露，该用户在所有终端的旧会话一并作废；
+        await _userKickDomainService.KickAllBestEffortAsync(user.Id);
 
         command.Result = user;
     }
@@ -644,6 +669,7 @@ public class CommandHandler
         }
 
         await _userDomainService.RemoveAsync(user.Id);
+        await _userKickDomainService.KickAllBestEffortAsync(user.Id);
     }
 
     [EventHandler]

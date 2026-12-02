@@ -72,7 +72,7 @@ builder.Services
         // 默认 scheme 仍是 "Bearer"，内部改为 PolicyScheme 按令牌形状转发：
         // JWT（三段）走本地验签（行为同前），Reference 客户端的 opaque 令牌走 SSO /connect/introspection
         // （踢人删行后下一次请求即 401）。introspection 密钥未配置时与历史行为完全一致。
-        // 详见 Infrastructure/Auth/MixedBearerAuthentication.cs 与 plan 文档 §7/§8
+        // 详见 Infrastructure/Auth/MixedBearerAuthentication.cs 与 docs/sso-online-user-kick.md 第 6 节
         options.DefaultAuthenticateScheme = AuthSchemes.Bearer;
         options.DefaultChallengeScheme = AuthSchemes.Bearer;
     })

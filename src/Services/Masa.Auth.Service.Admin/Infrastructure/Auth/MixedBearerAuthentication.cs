@@ -93,11 +93,11 @@ internal static class TokenSchemeSelector
 }
 
 /// <summary>
-/// 混合 Bearer 校验注册（Admin 是参考实现；其他 Masa 服务的拷贝清单与宿主前提见 plan 文档 §8 与 §9.7）。
+/// 混合 Bearer 校验注册（Admin 是参考实现；其他 Masa 服务的拷贝清单与宿主前提见 docs/sso-online-user-kick.md 第 6 节）。
 ///
 /// 背景：踢人（删 auth.PersistedGrant 行）对 JWT 客户端在 AT 过期前不生效（本地验签不问 SSO）；
 /// 把高安全客户端配成 AccessTokenType=Reference 后其 AT 是 opaque 句柄，资源端必须走
-/// SSO /connect/introspection 才能校验——删行后下一次请求即 401（踢人窗口 = 0 或缓存秒数，见 plan 文档 §7/§8）。
+/// SSO /connect/introspect 才能校验——删行后下一次请求即 401（踢人窗口 = 0 或缓存秒数，见 docs/sso-online-user-kick.md 第 6 节）。
 ///
 /// 三层 scheme：
 /// - "jwt"：本地验签（历史行为原样保留，含证书豁免等全部原配置）；
@@ -164,8 +164,7 @@ public static class MixedBearerAuthenticationExtensions
                 var (sub, sid, authTimeSeconds) = KickWatermarkValidator.ReadKickClaims(context.Principal);
                 if (await KickWatermarkValidator.IsKickedAsync(
                         services.GetRequiredService<IConnectionMultiplexer>(), sid, sub, authTimeSeconds,
-                         services.GetRequiredService<ILogger<KickWatermarkLog>>(), context.Principal.FindFirst("client_id")?.Value,
-                         context.Principal.FindFirst(Masa.Auth.Contracts.Admin.Infrastructure.Constants.KickWatermark.GenerationClaim)?.Value))
+                        services.GetRequiredService<ILogger<KickWatermarkLog>>(), context.Principal.FindFirst("client_id")?.Value))
                 {
                     context.Fail("The session has been revoked by an administrator");
                 }

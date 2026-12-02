@@ -61,7 +61,6 @@ public class CallbackModel : PageModel
             AdditionalClaims = additionalLocalClaims
         };
 
-        await Masa.Auth.Web.Sso.Infrastructure.OnlineUser.LoginRevocation.BindLoginGenerationAsync(HttpContext, isuser);
         await HttpContext.SignInAsync(isuser, localSignInProps);
 
         // delete temporary cookie used during external authentication

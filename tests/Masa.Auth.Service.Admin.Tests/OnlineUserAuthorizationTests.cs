@@ -6,8 +6,10 @@ using System.Text.RegularExpressions;
 using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Service.Admin.Infrastructure.Attributes;
 using Masa.Auth.Service.Admin.Infrastructure.Extensions;
+using Masa.Auth.Service.Admin.Infrastructure.Seeding;
 using Masa.Auth.Service.Admin.Services;
 using Masa.BuildingBlocks.StackSdks.Auth.Contracts.Enum;
+using Masa.Contrib.StackSdks.Config;
 using Microsoft.AspNetCore.Authorization;
 using Xunit;
 
@@ -17,6 +19,7 @@ namespace Masa.Auth.Service.Admin.Tests;
 /// 在线用户接口的鉴权约束。鉴权不在处理方法里做，而是靠方法上的特性（进入 endpoint 元数据后由框架执行），
 /// 所以"特性还在"和"路径推导出的权限码仍与种子权限对得上"都是需要固定住的约束——
 /// 任何一个被无意改掉，接口会静默变成"匿名可访问"或"所有人（含 admin）都 403"，没有编译期或运行期的提示。
+/// 种子权限怎么写入库（首次播种、存量库补齐）见 <c>PermissionSeederTests</c>。
 /// </summary>
 public class OnlineUserAuthorizationTests
 {
@@ -67,9 +70,12 @@ public class OnlineUserAuthorizationTests
         var path = $"/{OnlineUserService.BaseRoute}/{OnlineUserService.KickRoute}";
         var requestCode = $"{serviceId}." + Regex.Replace(Regex.Replace(path, @"\\", "."), "/", ".").Trim('.').ToLower();
 
-        // 与 AuthSeedData 里的种子参数一致
-        var seeded = new Masa.Auth.Domain.Permissions.Aggregates.Permission(
-            "auth", serviceId, "OnlineUserKick", ElementPermissionCodes.ApiOnlineUserKick, "", "", 1, PermissionTypes.Api);
+        // 种子里真实的踢人 Api 声明（目录里 Api 的 AppId 就是服务应用 Id），而不是在这里手写一份
+        var kickApi = PermissionCatalog.Build(project => $"{project.Name}-web-id", _ => serviceId)
+            .Single(system => system.SystemId == MasaStackProject.Auth.Name)
+            .Walk().Select(node => node.Spec)
+            .Single(spec => spec.Type == PermissionTypes.Api && spec.Code == ElementPermissionCodes.ApiOnlineUserKick);
+        var seeded = kickApi.ToPermission(MasaStackProject.Auth.Name);
 
         // 用户的 API 权限码列表 = 其拥有的 Api 权限的 ReplenishCode（见 QueryHandler.GetUserApiPermissionCodeQueryAsync）
         var userAllowCodes = new[] { seeded.ReplenishCode };

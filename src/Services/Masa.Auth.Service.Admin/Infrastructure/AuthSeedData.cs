@@ -3,8 +3,14 @@
 
 namespace Masa.Auth.Service.Admin.Infrastructure;
 
+/// <summary>
+/// 启动时的内置数据：权限、组织（部门、admin、system 用户、默认团队）、SSO 客户端。只做编排，每一步都是幂等的。
+/// 权限的定义在 <see cref="PermissionCatalog"/>，怎么收敛到库里见 <see cref="PermissionSeeder"/>。
+/// </summary>
 public class AuthSeedData
 {
+    const string SystemAccount = "system";
+
     public async Task SeedAsync(WebApplicationBuilder builder)
     {
         var serviceProvider = builder.Services.BuildServiceProvider();
@@ -13,171 +19,44 @@ public class AuthSeedData
         var context = serviceProvider.GetRequiredService<AuthDbContext>();
         var masaStackConfig = serviceProvider.GetRequiredService<IMasaStackConfig>();
         var _multiEnvironmentSetter = serviceProvider.GetRequiredService<IMultiEnvironmentSetter>();
+        var seedLogger = serviceProvider.GetService<ILoggerFactory>()?.CreateLogger<AuthSeedData>();
 
         _multiEnvironmentSetter.SetEnvironment(masaStackConfig.Environment);
 
+        var userSetter = serviceProvider.GetService<IUserSetter>();
+        var auditUser = new IdentityUser() { Id = masaStackConfig.GetDefaultUserId().ToString(), UserName = SystemAccount };
+        // using 声明等价于 try/finally：哪一步抛异常，审计用户也会被还原
+        using var userSetterHandle = userSetter!.Change(auditUser);
+
+        // 顺序沿用原来的：权限 → 组织 → SSO 客户端
+        await SeedPermissionsAsync(context, masaStackConfig, seedLogger);
+        await SeedOrganizationAsync(eventBus, context, masaStackConfig);
+        await SeedSsoClientsAsync(builder, eventBus, context, masaStackConfig);
+
+        #region all permission cache
+        // 必须在所有步骤之后：权限缓存按库整体重建。UserAuthorizedDomainEventHandler 在缓存里按 AppId + Code 找权限行，
+        // 缓存里没有刚补进库的行，会被 fail-closed 吞成"无权限"（内置 admin 也一样）
+        await eventBus.PublishAsync(new SyncPermissionRedisCommand());
+        #endregion
+    }
+
+    /// <summary>
+    /// 首次部署写入全部内置权限；已初始化的库只补代码依赖的行（接口权限、授予它们的 Element、随版本新增的页面），
+    /// 管理员改过、删过的菜单不动。目录与规则见 <see cref="PermissionCatalog"/> / <see cref="PermissionSeeder"/>。
+    /// </summary>
+    static async Task SeedPermissionsAsync(AuthDbContext context, IMasaStackConfig masaStackConfig, ILogger? logger)
+    {
+        var catalog = PermissionCatalog.Build(
+            project => masaStackConfig.GetWebId(project),
+            project => masaStackConfig.GetServiceId(project));
+        await PermissionSeeder.EnsureAsync(context, catalog, logger);
+    }
+
+    static async Task SeedOrganizationAsync(IEventBus eventBus, AuthDbContext context, IMasaStackConfig masaStackConfig)
+    {
         var departmentId = Guid.Empty;
         var adminStaffId = Guid.Empty;
-        string system = "system", admin = WellKnownAccounts.Admin;
-
-        var userSetter = serviceProvider.GetService<IUserSetter>();
-        var auditUser = new IdentityUser() { Id = masaStackConfig.GetDefaultUserId().ToString(), UserName = system };
-        var userSetterHandle = userSetter!.Change(auditUser);
-
-        #region Auth
-
-        var userPermission = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "User", "user", "User", "mdi-account-circle", 1, PermissionTypes.Menu);
-        var updateAccountPermission = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "AccountUpdate", ElementPermissionCodes.UserAccountUpdate, "", "", 1, PermissionTypes.Element);
-        updateAccountPermission.SetParent(userPermission.Id);
-
-        var rolePermission = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "RolePermission", "RolePermission", "", "mdi-shield-half-full", 2, PermissionTypes.Menu);
-        var role = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "Role", "role", "role", "", 1, PermissionTypes.Menu);
-        var permission = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "Permission", "permission", "permission/index", "", 2, PermissionTypes.Menu);
-        role.SetParent(rolePermission.Id);
-        permission.SetParent(rolePermission.Id);
-
-        var sso = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "SSO", "sso", "", "mdi-card-account-details-outline", 5, PermissionTypes.Menu);
-        var userClaim = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "UserClaim", "userClaim", "sso/userClaim", "", 1, PermissionTypes.Menu);
-        var identityResource = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "IdentityResource", "IdentityResource", "sso/identityResource", "", 2, PermissionTypes.Menu);
-        var apiScope = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "ApiScope", "ApiScope", "sso/apiScope", "", 3, PermissionTypes.Menu);
-        var apiResource = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "ApiResource", "ApiResource", "sso/apiResource", "", 4, PermissionTypes.Menu);
-        var client = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "Client", "Client", "sso/client", "", 5, PermissionTypes.Menu);
-        var customLogin = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "CustomLogin", "CustomLogin", "sso/customLogin", "", 6, PermissionTypes.Menu);
-
-        userClaim.SetParent(sso.Id);
-        identityResource.SetParent(sso.Id);
-        apiScope.SetParent(sso.Id);
-        apiResource.SetParent(sso.Id);
-        client.SetParent(sso.Id);
-        customLogin.SetParent(sso.Id);
-
-        var team = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "Team", "team", "team/index", "mdi-account-multiple", 3, PermissionTypes.Menu);
-        var teamAddElement = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "TeamAdd", ElementPermissionCodes.TeamAdd, "", "", 1, PermissionTypes.Element);
-        teamAddElement.SetParent(team.Id);
-        var teamAddApi = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetServiceId(MasaStackProject.Auth), "TeamAdd", ElementPermissionCodes.ApiTeamAdd, "", "", 1, PermissionTypes.Api);
-        teamAddElement.BindApiPermission(teamAddApi.Id);
-
-        // 模拟登录权限：授权树只渲染 Menu/Element，所以和 teamAdd 一样用 Element 作为授予入口，再绑定 Api 权限
-        var impersonateApi = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetServiceId(MasaStackProject.Auth), "UserImpersonate", ElementPermissionCodes.ApiUserImpersonate, "", "", 2, PermissionTypes.Api);
-        var userImpersonateElement = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "UserImpersonate", ElementPermissionCodes.UserImpersonate, "", "", 2, PermissionTypes.Element);
-        userImpersonateElement.SetParent(userPermission.Id);
-        userImpersonateElement.BindApiPermission(impersonateApi.Id);
-
-        //在线用户"强制下线"接口：端点上的 [MasaAuthorize]（不写 Code）按请求路径推导出 {serviceId}.api.online-user.kick，
-        //与本权限的 ReplenishCode 匹配，和 teamAddApi 同一套机制（Code 必须与路径推导结果一致，由 OnlineUserAuthorizationTests 固定）
-        var onlineUserKickApi = new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetServiceId(MasaStackProject.Auth), "OnlineUserKick", ElementPermissionCodes.ApiOnlineUserKick, "", "", 1, PermissionTypes.Api);
-
-        //在线用户管理页面：菜单 + "踢下线"按钮 Element，Element 绑定上面的 Api（teamAddElement/teamAddApi 同构），
-        //普通角色经授权树拿到 Element（连带绑定的 Api），内置 admin 走全部权限缓存
-        var onlineUser = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "OnlineUser", "onlineUser", "onlineUser", "mdi-account-clock-outline", 10, PermissionTypes.Menu);
-        var onlineUserKickElement = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "OnlineUserKick", ElementPermissionCodes.OnlineUserKick, "", "", 1, PermissionTypes.Element);
-        onlineUserKickElement.SetParent(onlineUser.Id);
-        onlineUserKickElement.BindApiPermission(onlineUserKickApi.Id);
-
-        var authMenus = new List<Permission>() {
-            rolePermission,role,permission,team,teamAddElement,teamAddApi,
-            onlineUser,onlineUserKickElement,onlineUserKickApi,
-            userPermission,updateAccountPermission,userImpersonateElement,impersonateApi,
-            new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth),"Organization","org","organization/index","mdi-file-tree-outline",4,PermissionTypes.Menu),
-            sso,userClaim,identityResource,apiScope,apiResource,client,customLogin,
-            new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth),"ThirdPartyIdp","thirdPartyIdp","thirdPartyIdp","mdi-arrange-bring-forward",6,PermissionTypes.Menu),
-            new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth),"Position","position","organization/position","mdi-post",7,PermissionTypes.Menu),
-            new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth),"OperationLog","operationLog","operationLog","mdi-record-circle",8,PermissionTypes.Menu),
-            new Permission(MasaStackProject.Auth.Name, masaStackConfig.GetWebId(MasaStackProject.Auth), "Webhook", "Webhook", "webhook", "mdi-webhook", 9, PermissionTypes.Menu)
-    };
-
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.Auth.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(authMenus));
-        }
-        #endregion
-
-        #region Pm
-        var pmMenus = new List<Permission>() {
-            new Permission(MasaStackProject.PM.Name,masaStackConfig.GetWebId(MasaStackProject.PM),"Overview","Overview","Overview","mdi-flag",1,PermissionTypes.Menu),
-            new Permission(MasaStackProject.PM.Name,masaStackConfig.GetWebId(MasaStackProject.PM),"Team","Team","Team","mdi-account-group-outline",2,PermissionTypes.Menu),
-        };
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.PM.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(pmMenus));
-        }
-        #endregion
-
-        #region Dcc
-        var dccMenus = new List<Permission>() {
-            new Permission(MasaStackProject.DCC.Name,masaStackConfig.GetWebId(MasaStackProject.DCC),"Overview","Overview","Overview","mdi-flag",1,PermissionTypes.Menu),
-            new Permission(MasaStackProject.DCC.Name,masaStackConfig.GetWebId(MasaStackProject.DCC),"Team","Team","Team","mdi-account-group-outline",2,PermissionTypes.Menu),
-            new Permission(MasaStackProject.DCC.Name,masaStackConfig.GetWebId(MasaStackProject.DCC),"PublicConfig","PublicConfig","Public","mdi-earth",3,PermissionTypes.Menu),
-            new Permission(MasaStackProject.DCC.Name,masaStackConfig.GetWebId(MasaStackProject.DCC),"LabelManagement","Label","Label","mdi-label",4,PermissionTypes.Menu),
-        };
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.DCC.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(dccMenus));
-        }
-        #endregion
-
-        #region Mc
-        var messageManagement = new Permission(Guid.NewGuid(), MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "MessageManagement", "messageManagement", "", "fa:fas fa-tasks", 2, PermissionTypes.Menu);
-        var sendMessage = new Permission(MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "SendMessage", "sendMessage", "messageTasks/sendMessage", "", 1, PermissionTypes.Menu);
-        var messageRecord = new Permission(MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "MessageRecord", "messageRecord", "messageRecords/messageRecordManagement", "", 2, PermissionTypes.Menu);
-        sendMessage.SetParent(messageManagement.Id);
-        messageRecord.SetParent(messageManagement.Id);
-
-        var messageTemplate = new Permission(Guid.NewGuid(), MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "MessageTemplate", "messageTemplate", "", "mdi-collage", 3, PermissionTypes.Menu);
-        var sms = new Permission(MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "Sms", "sms", "messageTemplates/smsTemplateManagement", "", 1, PermissionTypes.Menu);
-        var email = new Permission(MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "Email", "email", "messageTemplates/emailTemplateManagement", "", 2, PermissionTypes.Menu);
-        var websiteMessage = new Permission(MasaStackProject.MC.Name, masaStackConfig.GetWebId(MasaStackProject.MC), "WebsiteMessage", "websiteMessage", "messageTemplates/websiteMessageTemplateManagement", "", 3, PermissionTypes.Menu);
-        sms.SetParent(messageTemplate.Id);
-        email.SetParent(messageTemplate.Id);
-        websiteMessage.SetParent(messageTemplate.Id);
-
-        var mcMenus = new List<Permission>() {
-            new Permission(MasaStackProject.MC.Name,masaStackConfig.GetWebId(MasaStackProject.MC),"ChannelManagement","channelManagement","channels/channelManagement","mdi-email-outline",1,PermissionTypes.Menu),
-            messageManagement,sendMessage,messageRecord,
-            messageTemplate,sms,email,websiteMessage,
-            new Permission(MasaStackProject.MC.Name,masaStackConfig.GetWebId(MasaStackProject.MC),"ReceiverGroup","receiverGroup","receiverGroups/receiverGroupManagement","fa:fas fa-object-ungroup",4,PermissionTypes.Menu)
-        };
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.MC.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(mcMenus));
-        }
-        #endregion
-
-        #region Scheduler
-        var schedulerMenus = new List<Permission>() {
-            new Permission(MasaStackProject.Scheduler.Name,masaStackConfig.GetWebId(MasaStackProject.Scheduler),"Job","Job","Job","mdi-account-group-outline",1,PermissionTypes.Menu),
-            new Permission(MasaStackProject.Scheduler.Name,masaStackConfig.GetWebId(MasaStackProject.Scheduler),"ResourceFiles","scheduler.resource","resource","mdi-file-document-outline",2,PermissionTypes.Menu)
-        };
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.Scheduler.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(schedulerMenus));
-        }
-        #endregion 
-
-        #region Tsc
-        var tscMenus = new List<Permission>() {
-            new Permission(MasaStackProject.TSC.Name,masaStackConfig.GetWebId(MasaStackProject.TSC),"Team","Team","team","mdi-account-group-outline",1,PermissionTypes.Menu),
-            //new Permission(MasaStackProject.TSC.Name,masaStackConfig.GetWebId(MasaStackProject.TSC),"Dashboard","Dashboard","dashboard","mdi-view-dashboard",2,PermissionTypes.Menu),
-            new Permission(MasaStackProject.TSC.Name,masaStackConfig.GetWebId(MasaStackProject.TSC),"Log","Log","log","mdi-file-search",3,PermissionTypes.Menu),
-            new Permission(MasaStackProject.TSC.Name,masaStackConfig.GetWebId(MasaStackProject.TSC),"Trace","Trace","trace","mdi-chart-timeline-variant",4,PermissionTypes.Menu)
-        };
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.TSC.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(tscMenus));
-        }
-        #endregion
-
-        #region Alert
-        var alertMenus = new List<Permission>() {
-            new Permission(MasaStackProject.Alert.Name,masaStackConfig.GetWebId(MasaStackProject.Alert),"AlarmRule","AlarmRule","alarmRules","mdi-bell-outline",1,PermissionTypes.Menu),
-            new Permission(MasaStackProject.Alert.Name,masaStackConfig.GetWebId(MasaStackProject.Alert),"AlarmHistory","AlarmHistory","alarmHistory","mdi-chart-box",2,PermissionTypes.Menu),
-            new Permission(MasaStackProject.Alert.Name,masaStackConfig.GetWebId(MasaStackProject.Alert),"WebHook","WebHook","webHook","mdi-earth",3,PermissionTypes.Menu)
-        };
-        if (!context.Set<Permission>().Any(p => p.SystemId == MasaStackProject.Alert.Name))
-        {
-            await eventBus.PublishAsync(new SeedPermissionsCommand(alertMenus));
-        }
-        #endregion
+        string system = SystemAccount, admin = WellKnownAccounts.Admin;
 
         if (!context.Set<Department>().Any())
         {
@@ -250,9 +129,14 @@ public class AuthSeedData
             }
             await eventBus.PublishAsync(new AddTeamCommand(addTeamDto));
         }
+    }
 
-        #region SSO Client
-
+    static async Task SeedSsoClientsAsync(
+        WebApplicationBuilder builder,
+        IEventBus eventBus,
+        AuthDbContext context,
+        IMasaStackConfig masaStackConfig)
+    {
         var uiDomainPairs = masaStackConfig.GetUIDomainPairs();
         var clientDefaultLogoUrl = "https://cdn.masastack.com/stack/auth/ico/auth-client-default.svg";
         foreach (var uiDomainPair in uiDomainPairs)
@@ -275,7 +159,7 @@ public class AuthSeedData
                 // 它们过去指向 {ui}/account/frontchannellogout 与 {ui}/account/backchannellogout，
                 // 但这些前端是 nginx 托管的 WASM 静态站点，没有任何服务端路由能接收，
                 // 填了只会让 IS4 去 POST 一个不存在的地址（并在登出页渲染一个 404 的 iframe），还会误导排查。
-                // "被踢即下线"走 SSO 的 /session/status 探测心跳（见 online-user-kick_plan.md §9.2），不依赖客户端登记登出地址。
+                // "被踢即下线"走 SSO 的 /session/status 探测心跳（见 docs/sso-online-user-kick.md），不依赖客户端登记登出地址。
                 LogoUri = clientDefaultLogoUrl
             };
 
@@ -302,13 +186,5 @@ public class AuthSeedData
                 }
             }));
         }
-
-        #endregion
-
-        #region all permission cache
-        await eventBus.PublishAsync(new SyncPermissionRedisCommand());
-        #endregion
-
-        userSetterHandle.Dispose();
     }
 }

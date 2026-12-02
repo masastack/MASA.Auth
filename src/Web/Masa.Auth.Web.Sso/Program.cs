@@ -2,6 +2,7 @@
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
 using MASA.Lingua.SDK.AspNetCore;
+using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Web.Sso.Infrastructure;
 using Masa.Auth.Web.Sso.Infrastructure.BackgroundJobs;
 using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
@@ -125,6 +126,8 @@ builder.Services.Configure<HttpClientFactoryOptions>(Masa.Contrib.StackSdks.Auth
 builder.Services.AddMcClient(masaStackConfig.GetMcServiceDomain());
 builder.Services.AddPmClient(masaStackConfig.GetPmServiceDomain());
 builder.Services.AddTransient<IConsentMessageStore, ConsentResponseStore>();
+// 门户 Cookie 寿命、"记住我"时长、门户会话行 Expiration、登出时 sid 水位线 TTL 都是同一个常量：
+// OnlineUserConsts.SsoCookieMaxLifetime（Admin 算踢人水位线 TTL 的下限也取它，两个进程共用一份代码，不需要配成一致）。
 builder.Services.AddScoped<IEventSink, IdentityServerEventSink>();
 builder.Services.AddSameSiteCookiePolicy();
 builder.Services.AddMultilevelCache(distributedCacheOptions =>
@@ -233,6 +236,12 @@ builder.Services.AddValidatorsFromAssembly(Assembly.GetEntryAssembly());
 builder.Services.AddSsoKickWatermark();
 
 var app = builder.Build();
+
+// 登录 IP 与 Diagnostics 页面的"仅本机访问"判断读 Connection.RemoteIpAddress：SSO 在网关 / Ingress 之后时它是代理地址，
+// 所以把可信代理的 X-Forwarded-For 还原进去。必须在管线最前面（异常处理、HTTPS 重定向之前）；
+// 只转发 X-Forwarded-For（不碰 scheme / host，避免影响 IS4 的 issuer 与跳转）；
+// 设了 ASPNETCORE_FORWARDEDHEADERS_ENABLED=true 时宿主已处理，这里不重复。可信代理与前提见 ClientIpForwarding
+app.UseClientIpForwarding(builder.Configuration);
 
 // Configure the HTTP request pipeline.
 if (!app.Environment.IsDevelopment())

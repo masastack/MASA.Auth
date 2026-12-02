@@ -2,6 +2,7 @@
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
 using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
+using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 
 namespace Masa.Auth.Web.Sso.Controllers;
 
@@ -13,8 +14,8 @@ public class AccountController : Controller
     readonly IIdentityServerInteractionService _interaction;
     readonly IEventService _events;
     readonly I18n _i18n;
-    readonly IPersistedGrantStore _persistedGrantStore;
     readonly IUserSession _userSession;
+    readonly ILogoutSessionTerminator _sessionTerminator;
     readonly ILogger<AccountController> _logger;
 
     public AccountController(
@@ -22,16 +23,16 @@ public class AccountController : Controller
         IEventService events,
         IAuthClient authClient,
         I18n i18n,
-        IPersistedGrantStore persistedGrantStore,
         IUserSession userSession,
+        ILogoutSessionTerminator sessionTerminator,
         ILogger<AccountController> logger)
     {
         _interaction = interaction;
         _events = events;
         _authClient = authClient;
         _i18n = i18n;
-        _persistedGrantStore = persistedGrantStore;
         _userSession = userSession;
+        _sessionTerminator = sessionTerminator;
         _logger = logger;
     }
 
@@ -76,7 +77,9 @@ public class AccountController : Controller
                     props = new AuthenticationProperties
                     {
                         IsPersistent = true,
-                        ExpiresUtc = DateTimeOffset.UtcNow.Add(LoginOptions.RememberMeLoginDuration)
+                        // "记住我"的时长来自 OnlineUserConsts.SsoCookieMaxLifetime：门户会话行 Expiration 与水位线 TTL 取同一个常量，
+                        // 这样三者不会漂移（Cookie 比水位线久，被踢的 Cookie 会在水位线过期后重新生效）
+                        ExpiresUtc = DateTimeOffset.UtcNow.Add(OnlineUserConsts.SsoCookieMaxLifetime)
                     };
                 }
 
@@ -94,7 +97,6 @@ public class AccountController : Controller
                 isuser.AdditionalClaims.Add(new Claim(IdentityClaimConsts.EMAIL, user.Email ?? ""));
 
                 //us sign in
-                await Masa.Auth.Web.Sso.Infrastructure.OnlineUser.LoginRevocation.BindLoginGenerationAsync(HttpContext, isuser);
                 await HttpContext.SignInAsync(isuser, props);
 
                 await _events.RaiseAsync(new UserLoginSuccessEvent(user.Name, user.Id.ToString(), user.DisplayName, clientId: context?.Client.ClientId));
@@ -148,61 +150,98 @@ public class AccountController : Controller
         }
     }
 
+    /// <summary>
+    /// 登出入口（GET）。这个地址任何站点都能让用户的浏览器访问（链接、图片、iframe、重定向），
+    /// 所以用 Fetch Metadata 头挡掉跨站发起的导航（Sec-Fetch-Site: cross-site，ASVS 10.6.2）：
+    /// 第三方站点放一个链接 / 图片就能强制登出用户的攻击面由它关闭。
+    /// none（地址栏、书签）、same-origin、same-site 放行——所有正常登出流程
+    /// （菜单、首页按钮、/connect/endsession 经 /account/logout 页发起的跳转）都是本站页面上发起的同源导航。
+    /// 没有这个头的老浏览器（2019 年前）按放行处理，退化为旧行为（GET 可直接登出）。
+    /// </summary>
     [HttpGet]
     public async Task<IActionResult> Logout(string logoutId = "")
     {
-        var redirectUrl = "/Account/Logout/Loggedout";
+        if (User.Identity?.IsAuthenticated != true)
+        {
+            // 没有登录态：没有会话可终止，直接回到"已登出"页
+            return Redirect(LoggedOutUrl(logoutId));
+        }
+
+        if (Request.Headers.TryGetValue("Sec-Fetch-Site", out var fetchSite) && fetchSite == "cross-site")
+        {
+            // 跨站导航（第三方站点的链接 / 图片 / iframe）：不登出。用户仍处于登录态，回到首页
+            return Redirect("/");
+        }
+
+        return await SignOutAndTerminateAsync(logoutId);
+    }
+
+    async Task<IActionResult> SignOutAndTerminateAsync(string? logoutId)
+    {
+        if (User.Identity?.IsAuthenticated != true)
+        {
+            return Redirect(LoggedOutUrl(logoutId));
+        }
+
+        // 登出上下文必须在签出之前创建：它要从当前会话读取"哪些客户端登录过"，签出后就读不到了
         if (string.IsNullOrWhiteSpace(logoutId))
         {
             logoutId = await _interaction.CreateLogoutContextAsync();
         }
-        redirectUrl = $"{redirectUrl}?logoutId={logoutId}";
-        if (User.Identity != null && User.Identity.IsAuthenticated == true)
+        var redirectUrl = LoggedOutUrl(logoutId);
+
+        // 同样在签出之前取 sid 并终止这个浏览器会话（水位线 + 删 grant，含门户会话行），签出后事件上下文里已无法取 sid
+        await TerminateSessionAsync(User.GetSubjectId(), await _userSession.GetSessionIdAsync());
+
+        // delete local authentication cookie
+        await HttpContext.SignOutAsync();
+
+        foreach (var cookies in HttpContext.Request.Cookies)
         {
-            // 在签出 Cookie 前取 sid 删除本浏览器的门户会话行（sso_session），
-            // 让 Admin 在线列表及时移除；签出后事件上下文里已无法取 sid
-            try
+            if (cookies.Key == CookieKeyConfig.LangCookieKey)
+                continue;
+
+            HttpContext.Response.Cookies.Delete(cookies.Key);
+        }
+
+        // raise the logout event
+        await _events.RaiseAsync(new UserLogoutSuccessEvent(User.GetSubjectId(), User.GetDisplayName()));
+
+        // see if we need to trigger federated logout
+        var idp = User.FindFirst(JwtClaimTypes.IdentityProvider)?.Value;
+
+        // if it's a local login we can ignore this workflow
+        if (idp != null && idp != IdentityServerConstants.LocalIdentityProvider)
+        {
+            // we need to see if the provider supports external logout
+            if (await HttpContext.GetSchemeSupportsSignOutAsync(idp))
             {
-                var sessionId = await _userSession.GetSessionIdAsync();
-                if (!string.IsNullOrEmpty(sessionId))
-                {
-                    await _persistedGrantStore.RemoveAsync(
-                        $"{OnlineUserConsts.PortalSessionKeyPrefix}{User.GetSubjectId()}:{sessionId}");
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to remove sso_session row on logout for subject {SubjectId}", User.GetSubjectId());
-            }
-
-            // delete local authentication cookie
-            await HttpContext.SignOutAsync();
-
-            foreach (var cookies in HttpContext.Request.Cookies)
-            {
-                if (cookies.Key == CookieKeyConfig.LangCookieKey)
-                    continue;
-
-                HttpContext.Response.Cookies.Delete(cookies.Key);
-            }
-
-            // raise the logout event
-            await _events.RaiseAsync(new UserLogoutSuccessEvent(User.GetSubjectId(), User.GetDisplayName()));
-
-            // see if we need to trigger federated logout
-            var idp = User.FindFirst(JwtClaimTypes.IdentityProvider)?.Value;
-
-            // if it's a local login we can ignore this workflow
-            if (idp != null && idp != IdentityServerConstants.LocalIdentityProvider)
-            {
-                // we need to see if the provider supports external logout
-                if (await HttpContext.GetSchemeSupportsSignOutAsync(idp))
-                {
-                    // this triggers a redirect to the external provider for sign-out
-                    return SignOut(new AuthenticationProperties { RedirectUri = redirectUrl }, idp);
-                }
+                // this triggers a redirect to the external provider for sign-out
+                return SignOut(new AuthenticationProperties { RedirectUri = redirectUrl }, idp);
             }
         }
+
         return Redirect(redirectUrl);
     }
+
+    async Task TerminateSessionAsync(string subjectId, string? sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            return;
+        }
+
+        try
+        {
+            await _sessionTerminator.TerminateAsync(subjectId, sessionId);
+        }
+        catch (Exception ex)
+        {
+            // 终止失败不能阻断登出：Cookie 照常签出，剩下的凭证靠过期或管理员踢人兜底
+            _logger.LogError(ex, "Failed to terminate the browser session of subject {SubjectId} on logout", subjectId);
+        }
+    }
+
+    static string LoggedOutUrl(string? logoutId)
+        => $"/Account/Logout/Loggedout?logoutId={Uri.EscapeDataString(logoutId ?? string.Empty)}";
 }

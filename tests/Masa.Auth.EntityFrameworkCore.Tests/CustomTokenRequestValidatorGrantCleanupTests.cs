@@ -94,12 +94,18 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     /// <summary>refresh 请求：IS4 在调用自定义验证器前已赋值 RefreshToken / Subject（反编译 4.1.2 确认）。
     /// 链键取自 refresh token 的 AccessToken（sub / sid claim），与落库行的列同源；存量 App 链没有 sid claim</summary>
     static ValidatedTokenRequest RefreshRequest(string subjectId, string clientId, string? sessionId,
-        TokenUsage usage = TokenUsage.OneTimeOnly)
+        TokenUsage usage = TokenUsage.OneTimeOnly, long? authTime = null)
     {
-        var claims = new List<Claim> { new("sub", subjectId), new("masa_login_generation", "0") };
+        var claims = new List<Claim> { new("sub", subjectId) };
         if (sessionId != null)
         {
             claims.Add(new Claim("sid", sessionId));
+        }
+
+        // 登录时刻（秒）：IS4 把它存在 refresh_token 的 AccessToken claims 里，续期不会改
+        if (authTime != null)
+        {
+            claims.Add(new Claim("auth_time", authTime.Value.ToString()));
         }
 
         var refreshToken = new RefreshToken
@@ -125,13 +131,13 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     /// <c>ValidatedResources.Resources.OfflineAccess</c>，null 表示该字段没被赋值）；
     /// 客户端本身默认 <c>AllowOfflineAccess=true</c>（与 AddClientDto 的默认一致）——"被允许"不等于"本次申请了"</summary>
     static ValidatedTokenRequest LoginRequest(string grantType, string subjectId, string clientId,
-        string? sessionId = null, bool? requestedOffline = true, bool clientAllowsOffline = true) => new()
+        string? sessionId = null, bool? requestedOffline = true, bool clientAllowsOffline = true, long? authTime = null) => new()
     {
         GrantType = grantType,
         Client = NewClient(clientId, offline: clientAllowsOffline),
-        Subject = new ClaimsPrincipal(new ClaimsIdentity(grantType == "authorization_code"
-            ? new[] { new Claim("sub", subjectId), new Claim("masa_login_generation", "0") }
-            : new[] { new Claim("sub", subjectId) })),
+        Subject = new ClaimsPrincipal(new ClaimsIdentity(authTime is null
+            ? new[] { new Claim("sub", subjectId) }
+            : new[] { new Claim("sub", subjectId), new Claim("auth_time", authTime.Value.ToString()) })),
         SessionId = sessionId,
         ValidatedResources = requestedOffline is null
             ? null!
@@ -140,11 +146,23 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
 
     sealed class ActiveSessions : Masa.Auth.Web.Sso.Infrastructure.OnlineUser.IKickWatermarkReader
     {
-        public string? Generation { get; set; }
         public string? RevokedSid { get; set; }
-        public Task<string?> GetGenerationAsync(string sub) => Task.FromResult(Generation);
+
+        /// <summary>sub 级水位线（踢全部，unix 毫秒），只对用户 "subject" 生效。</summary>
+        public long? SubjectKickedAtMs { get; set; }
+
         public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => Task.FromResult((sub, sid, clientId) == ("subject", "revoked-sid", "web"));
-        public Task<long?> GetKickedAtMsAsync(string? sid, string? sub) => Task.FromResult<long?>(sid != null && sid == RevokedSid ? 100_999 : null);
+
+        public Task<long?> GetKickedAtMsAsync(string? sid, string? sub)
+        {
+            long? latest = sid != null && sid == RevokedSid ? 100_999 : null;
+            if (sub == "subject" && SubjectKickedAtMs is long subjectKick && (latest is null || subjectKick > latest))
+            {
+                latest = subjectKick;
+            }
+
+            return Task.FromResult(latest);
+        }
     }
 
     async Task<Dictionary<string, object>> ValidateAsync(ValidatedTokenRequest request, PersistedGrantDbContext? context = null)
@@ -173,29 +191,60 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
             await validator.ValidateAsync(ctx);
             return !ctx.Result.IsError;
         }
-        ValidatedTokenRequest Rotation(string sid, string? version)
-        {
-            var r = RefreshRequest("subject", "mobile", sid);
-            var claims = r.RefreshToken.AccessToken.Claims.Where(c => c.Type != "masa_login_generation").ToList();
-            claims.Add(new Claim("auth_time", "100"));
-            if (version != null) claims.Add(new Claim("masa_login_generation", version));
-            r.RefreshToken.AccessToken.Claims = claims;
-            return r;
-        }
+        // 续期请求：auth_time 是登录时刻（秒），续期不会刷新它
+        ValidatedTokenRequest Rotation(string sid, long authTime) => RefreshRequest("subject", "mobile", sid, authTime: authTime);
 
         var first = LoginRequest("password", "subject", "mobile");
         Assert.True(await Allowed(first));
-        var initial = first.Subject.FindFirst("masa_login_generation")!.Value;
-        Assert.True(await Allowed(Rotation(first.SessionId, initial))); // validation before deletion
+        Assert.True(await Allowed(Rotation(first.SessionId, 100))); // validation before deletion
         state.RevokedSid = first.SessionId;
-        Assert.False(await Allowed(Rotation(first.SessionId, initial))); // replacement issued after deletion
-        Assert.True(await Allowed(Rotation("app:second-phone", initial)));
-        state.Generation = "replacement"; // global kick while the second phone is rotating
-        Assert.False(await Allowed(Rotation("app:second-phone", initial)));
-        Assert.False(await Allowed(Rotation("app:legacy", null)));
+        Assert.False(await Allowed(Rotation(first.SessionId, 100))); // replacement issued after deletion
+        Assert.True(await Allowed(Rotation("app:second-phone", 100)));
+        state.SubjectKickedAtMs = 200_000; // global kick while the second phone is rotating
+        Assert.False(await Allowed(Rotation("app:second-phone", 100)));
+        Assert.False(await Allowed(Rotation("app:legacy", 100)));
+        // 全局踢之后重新登录：新登录的 refresh_token 带晚于水位线的 auth_time，无需任何"绑定"即可续期
         var fresh = LoginRequest("password", "subject", "mobile");
         Assert.True(await Allowed(fresh));
-        Assert.True(await Allowed(Rotation(fresh.SessionId, fresh.Subject.FindFirst("masa_login_generation")!.Value)));
+        Assert.True(await Allowed(Rotation(fresh.SessionId, 201)));
+    }
+
+    [Theory]
+    [InlineData("refresh_token", 199, true)]        // 登录早于 sub 级水位线（踢全部）：令牌端点拒绝
+    [InlineData("refresh_token", 200, false)]       // 与踢人同一秒：按未被踢，不误伤刚重登的用户
+    [InlineData("refresh_token", 201, false)]
+    [InlineData("authorization_code", 199, true)]   // 踢全部之前发出的授权码同样拒绝
+    [InlineData("authorization_code", 201, false)]
+    public async Task SubjectWatermark_RejectsOnlyLoginsThatPredateIt(string grantType, long authTime, bool rejected)
+    {
+        var state = new ActiveSessions { SubjectKickedAtMs = 200_999 };
+        var validator = new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
+        var request = grantType == "refresh_token"
+            ? RefreshRequest("subject", "web", "browser-sid", authTime: authTime)
+            : LoginRequest("authorization_code", "subject", "web", "browser-sid", authTime: authTime);
+        var context = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
+
+        await validator.ValidateAsync(context);
+
+        Assert.Equal(rejected, context.Result.IsError);
+        if (rejected) Assert.Equal("invalid_grant", context.Result.Error);
+    }
+
+    [Fact]
+    public async Task SubjectWatermark_DoesNotRejectAnotherUser_AndNeedsNoSid()
+    {
+        var state = new ActiveSessions { SubjectKickedAtMs = 200_000 };
+        var validator = new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
+        async Task<bool> Rejected(ValidatedTokenRequest request)
+        {
+            var context = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
+            await validator.ValidateAsync(context);
+            return context.Result.IsError;
+        }
+
+        Assert.False(await Rejected(RefreshRequest("someone-else", "web", "browser-sid", authTime: 100)));
+        // 回填 sid 之前签发的 refresh_token 没有 sid：sub 级水位线照样命中
+        Assert.True(await Rejected(RefreshRequest("subject", "web", sessionId: null, authTime: 100)));
     }
 
     [Fact]
@@ -397,6 +446,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
 
     [Theory]
     [InlineData("urn:ietf:params:oauth:grant-type:token-exchange", null, true, true)] // 管理员模拟（RFC 8693 token-exchange）：不能杀被模拟者的真实会话
+    [InlineData("impersonation", null, true, true)]         // 旧版管理员模拟（已过时但仍在服务）：同样不能杀被模拟者的真实会话
     [InlineData("password", null, false, true)]             // 客户端允许 offline_access，但本次没申请：不会签发新 refresh_token，不能清旧会话
     [InlineData("password", null, null, true)]              // scope 校验结果缺失：按"未申请"处理
     [InlineData("password", null, false, false)]            // 客户端不允许 offline_access：同样不会产生会话行

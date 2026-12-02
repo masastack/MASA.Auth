@@ -12,7 +12,7 @@ namespace Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 /// 踢人水位线检查（SSO 门户 Cookie 拦截，挂在 OnValidatePrincipal 管道）。
 ///
 /// 语义：Admin 踢人时写 online:kicked-at:sub:{sub} / online:kicked-at:sid:{sid}
-/// （unix 毫秒，TTL 30 天，不删键）。比较的是 Cookie 的 IssuedUtc：
+/// （unix 毫秒，不删键，靠 TTL 过期；TTL 由写入方决定，规则见 <see cref="KickWatermark"/>）。比较的是 Cookie 的 IssuedUtc：
 /// - ASP.NET Core 的滑动续期会把 IssuedUtc 更新为"最近一次续期时刻"（并非登录时刻），
 ///   但 OnValidatePrincipal 先于续期执行：被踢后的第一次请求就会被拒绝并 SignOut，
 ///   旧 Cookie 没有机会再续期，所以"IssuedUtc 早于水位线"仍然精确等价于"被踢前签发/续期的 Cookie"；
@@ -30,7 +30,7 @@ public static class SsoKickWatermark
 
     /// <summary>
     /// 命中水位线则拒绝 principal 并强制登出。
-    /// sid 级优先（只拒该浏览器），sub 级兜底（踢全部时拒该用户所有旧 Cookie）。
+    /// sid 级（只拒该浏览器）与 sub 级（踢全部时拒该用户所有旧 Cookie）取较晚者，与 Cookie 的签发时刻比较。
     /// </summary>
     public static async Task RejectKickedSessionAsync(CookieValidatePrincipalContext context)
     {
@@ -50,10 +50,7 @@ public static class SsoKickWatermark
             .GetRequiredService<IConnectionMultiplexer>()
             .GetDatabase();
 
-        var reader = context.HttpContext.RequestServices.GetRequiredService<IKickWatermarkReader>();
-        var bound = context.Principal?.FindFirst(KickWatermark.GenerationClaim)?.Value;
-        var current = sub == null ? null : await reader.GetGenerationAsync(sub);
-        if (!KickWatermark.GenerationChanged(bound, current) && !await IsKickedAsync(db, sid, null, issuedUtc))
+        if (!await IsKickedAsync(db, sid, sub, issuedUtc))
             return;
 
         context.RejectPrincipal();
@@ -88,12 +85,11 @@ public static class SsoKickWatermark
 }
 
 /// <summary>
-/// 读取踢人水位线的抽象，供 <c>UserProfileService.IsActiveAsync</c> 使用；
+/// 读取踢人水位线的抽象，供令牌侧（<c>UserProfileService.IsActiveAsync</c>、令牌端点校验）使用；
 /// 抽成接口是为了让令牌校验链路在不启 Redis 的测试里可替换（<see cref="RedisKickWatermarkReader"/> 为生产实现）。
 /// </summary>
 public interface IKickWatermarkReader
 {
-    Task<string?> GetGenerationAsync(string sub);
     /// <summary>适用于 sid / sub 的最近一次踢人时刻（unix 毫秒），没有则 null。</summary>
     Task<long?> GetKickedAtMsAsync(string? sid, string? sub);
     Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId);
@@ -105,8 +101,6 @@ public class RedisKickWatermarkReader : IKickWatermarkReader
 
     public RedisKickWatermarkReader(IConnectionMultiplexer mux) => _mux = mux;
 
-    public async Task<string?> GetGenerationAsync(string sub) => (string?)await _mux.GetDatabase().StringGetAsync(KickWatermark.GenerationKey(sub));
-
     public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId)
         => _mux.GetDatabase().KeyExistsAsync(OnlineUserConsts.RevokedClientSessionKey(sub, sid, clientId));
 
@@ -114,33 +108,57 @@ public class RedisKickWatermarkReader : IKickWatermarkReader
         => SsoKickWatermark.GetKickedAtMsAsync(_mux.GetDatabase(), sid, sub);
 }
 
-internal static class LoginRevocation
+/// <summary>
+/// 写 sid 级踢人水位线的抽象，供用户主动登出用（<see cref="LogoutSessionTerminator"/>）。
+/// 与读取侧 <see cref="IKickWatermarkReader"/> 对称：抽成接口是为了让登出流程在不启 Redis 的测试里可替换。
+/// 写入约定与 Admin 踢人（UserKickDomainService）写浏览器 sid 水位线完全一致，读取侧不需要区分来源。
+/// </summary>
+public interface IKickWatermarkWriter
 {
-    internal static async Task BindLoginGenerationAsync(this HttpContext http, IdentityServerUser user)
+    /// <summary>
+    /// 写 <c>online:kicked-at:sid:{sid}</c> = 当前时刻（unix 毫秒），TTL 取 <see cref="OnlineUserConsts.SsoCookieMaxLifetime"/>。
+    /// 签发时刻（<c>auth_time</c> / Cookie 的 IssuedUtc）早于它的、属于这个浏览器会话的凭证从此都算已下线。
+    /// <para>
+    /// 这里是用户自己登出，TTL 只覆盖 Cookie 寿命，不读库追踪客户端的刷新令牌寿命（Admin 的安全类踢人才按库取较大者，
+    /// 见 <c>UserKickDomainService</c>）。唯一的缺口：客户端刷新令牌的绝对寿命长于 Cookie，且登出的同一时刻另一个页签恰好在续期，
+    /// 这行新写入的续期行可能在水位线过期后重新生效；受影响的只是用户自己的这个会话。
+    /// </para>
+    /// </summary>
+    Task MarkSessionKickedAsync(string sessionId);
+}
+
+public class RedisKickWatermarkWriter : IKickWatermarkWriter
+{
+    readonly IConnectionMultiplexer _mux;
+
+    public RedisKickWatermarkWriter(IConnectionMultiplexer mux)
     {
-        var current = await http.RequestServices.GetRequiredService<IKickWatermarkReader>().GetGenerationAsync(user.SubjectId);
-        foreach (var claim in user.AdditionalClaims.Where(c => c.Type == KickWatermark.GenerationClaim).ToArray())
-            user.AdditionalClaims.Remove(claim);
-        user.AdditionalClaims.Add(new Claim(KickWatermark.GenerationClaim, current ?? KickWatermark.InitialGeneration));
+        _mux = mux;
     }
 
+    public Task MarkSessionKickedAsync(string sessionId)
+        => _mux.GetDatabase().StringSetAsync(
+            OnlineUserConsts.KickedAtSessionKey(sessionId),
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(),
+            OnlineUserConsts.SsoCookieMaxLifetime);
+}
+
+internal static class LoginRevocation
+{
+    /// <summary>
+    /// 令牌侧判定：该 principal（访问令牌 / refresh_token / 授权码里取出的 subject）是否已被踢。
+    /// sid 级与 sub 级水位线、(sub, sid, client) 级撤销标记并发各读一次，交给 <see cref="KickWatermark.IsSessionRevoked"/> 判定
+    /// ——sid 级与 sub 级必须分开读：App 会话上的"有 sid 标记即被踢"只看 sid 级标记，不能被 sub 级标记（踢全部）触发。
+    /// 缺 <c>auth_time</c> 时只剩不看时间的规则（单客户端撤销、App 会话的 sid 标记）仍能判定，时间比较按未被踢处理。
+    /// </summary>
     internal static async Task<bool> IsRevokedAsync(this IKickWatermarkReader reader, ClaimsPrincipal subject, string? sid, string? clientId)
     {
         if (subject.FindFirst("sub")?.Value is not string sub) return false;
-        var current = reader.GetGenerationAsync(sub);
         var session = sid == null ? Task.FromResult<long?>(null) : reader.GetKickedAtMsAsync(sid, null);
+        var subjectLevel = reader.GetKickedAtMsAsync(null, sub);
         var client = sid == null || clientId == null ? Task.FromResult(false) : reader.IsClientRevokedAsync(sub, sid, clientId);
-        await Task.WhenAll(current, session, client);
-        return KickWatermark.IsSessionRevoked(await client, sid, await session,
-            long.TryParse(subject.FindFirst("auth_time")?.Value, out var t) ? t : null,
-            subject.FindFirst(KickWatermark.GenerationClaim)?.Value, await current);
-    }
-
-    internal static async Task BindAsync(this IKickWatermarkReader reader, ClaimsPrincipal principal)
-    {
-        if (principal.FindFirst("sub")?.Value is not string sub || principal.Identity is not ClaimsIdentity identity) return;
-        foreach (var id in principal.Identities)
-            foreach (var claim in id.FindAll(KickWatermark.GenerationClaim).ToArray()) id.RemoveClaim(claim);
-        identity.AddClaim(new Claim(KickWatermark.GenerationClaim, await reader.GetGenerationAsync(sub) ?? KickWatermark.InitialGeneration));
+        await Task.WhenAll(session, subjectLevel, client);
+        return KickWatermark.IsSessionRevoked(await client, sid, await session, await subjectLevel,
+            long.TryParse(subject.FindFirst("auth_time")?.Value, out var t) ? t : null);
     }
 }

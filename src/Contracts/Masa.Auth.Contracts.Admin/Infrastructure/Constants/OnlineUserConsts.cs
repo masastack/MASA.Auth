@@ -31,15 +31,23 @@ public static class OnlineUserConsts
     /// <summary>门户会话行 Key 前缀，完整 Key = {prefix}{subjectId}:{sid}</summary>
     public const string PortalSessionKeyPrefix = "sso-session:";
 
-    /// <summary>SSO Cookie 的最长寿命（天）。这是"记住我"登录时长的唯一来源：
-    /// LoginOptions.RememberMeLoginDuration、门户会话行 TTL、踢人水位线 TTL 都引用它，
-    /// 三者必须一致——水位线若比 Cookie 先过期，被踢的 Cookie 会重新生效</summary>
-    public const int SsoCookieMaxLifetimeDays = 30;
+    /// <summary>
+    /// 门户 Cookie 的最长寿命，即登录页勾选"记住我"时的有效期（登录页默认勾选）。
+    /// 同一个值同时决定另外两处，所以只在这里写一次：门户会话行的 Expiration、登出时 sid 水位线的 TTL。
+    /// Admin 踢人写的水位线 TTL 以它为**下限**，再与库里客户端的刷新令牌绝对寿命取较大者（见 <see cref="KickWatermark"/>），
+    /// 所以这里的值调小不会让被踢的 Cookie 复活；调大要多活几天。
+    ///
+    /// 为什么是常量而不是配置：Cookie 是 SSO 域级的一个，签名方（SSO）与读它的方（Admin 算水位线 TTL）
+    /// 是两个进程，配置成两份就必然有一天对不上；30 天也是这套系统一直以来的实际行为，没有改它的理由。
+    /// 需要按用户/客户端收紧会话时，用客户端自己的 UserSsoLifetime（authorize 时强制重登）与令牌寿命，
+    /// 那两项在库里按客户端配置，与这里无关。
+    /// </summary>
+    public static readonly TimeSpan SsoCookieMaxLifetime = TimeSpan.FromDays(30);
 
-    /// <summary>门户会话行 Expiration：取 Cookie 最长寿命。
-    /// 会话 Cookie 随浏览器关闭失效时服务器感知不到，行会留到 TTL 到期（或登出 / 踢人删行），
-    /// 期间在 Admin 列表里表现为"仍有存活会话"、可被踢</summary>
-    public const int PortalSessionLifetimeDays = SsoCookieMaxLifetimeDays;
+    /// <summary>门户会话行（Type=sso_session）的 Expiration 寿命：取 Cookie 最长寿命。</summary>
+    public static TimeSpan PortalSessionLifetime => SsoCookieMaxLifetime;
+
+    // 水位线键 TTL 不是常量：Admin 踢人时按库里客户端的刷新令牌寿命与 SsoCookieMaxLifetime 取较大者，见 KickWatermark。
 
     /// <summary>Admin → SSO 踢人通知 Stream（传输用途，非存储）</summary>
     public const string KickRequestStream = "auth:kick-requests";
@@ -54,8 +62,9 @@ public static class OnlineUserConsts
     /// <summary>踢人 Stream 的 consumer group 名</summary>
     public const string KickConsumerGroup = "sso";
 
-    /// <summary>SSO Cookie 拦截水位线键前缀，值为 unix 毫秒，不删键。
-    /// 完整键：{prefix}sub:{subjectId}（踢全部）/ {prefix}sid:{sessionId}（踢单会话）</summary>
+    /// <summary>SSO Cookie 拦截水位线键前缀，值为 unix 毫秒，不主动删键。
+    /// 完整键：{prefix}sub:{subjectId}（踢全部）/ {prefix}sid:{sessionId}（踢单会话）。
+    /// sub 级与浏览器 sid 级键带 TTL（规则见 <see cref="KickWatermark"/>；有永不过期的刷新令牌时不设）；<see cref="AppSessionPrefix"/> 开头的 sid 级键不设 TTL</summary>
     public const string KickedAtKeyPrefix = "online:kicked-at:";
 
     public static string KickedAtSubjectKey(string subjectId) => $"{KickedAtKeyPrefix}sub:{subjectId}";
@@ -68,9 +77,6 @@ public static class OnlineUserConsts
 
     /// <summary>踢人消息已处理标记前缀（幂等去重，值 = Stream EntryId）</summary>
     public const string KickProcessedKeyPrefix = "online:kick-done:";
-
-    /// <summary>水位线键 TTL：取 Cookie 最长寿命，保证水位线不会早于被踢的 Cookie 过期</summary>
-    public const int KickedAtKeyTtlDays = SsoCookieMaxLifetimeDays;
 
     /// <summary>渠道：浏览器（code 流，PersistedGrant.SessionId 非空）</summary>
     public const string ChannelWeb = "Web";

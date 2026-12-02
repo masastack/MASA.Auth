@@ -21,7 +21,7 @@ namespace Masa.Auth.EntityFrameworkCore.Tests;
 /// <summary>
 /// grant 冒烟测试（verify-grant-store）：SSO 运行时的 grant store 已静态查明是 IS4 官方 EF
 /// operational store（AddOperationalStore&lt;PersistedGrantDbContext&gt;；Masa 的 AddOidcCacheStorage
-/// 注册的是 Masa 自己命名空间的同名接口，无法实现 IS4 接口，见计划二节证据链）。
+/// 注册的是 Masa 自己命名空间的同名接口，无法实现 IS4 接口）。
 /// 本测试用同一实现 + SQLite 内存库验证在线用户功能依赖的四个语义：
 /// 1. 自定义 Type="sso_session"（门户会话行）可经 IS4 的 StoreAsync 写入并被读出——IS4 不校验 Type 枚举；
 /// 2. IS4 store 的 RemoveAllAsync(SubjectId) 不区分 Type（含自定义门户行与 user_consent）——这是 IS4 自身语义；
@@ -30,7 +30,7 @@ namespace Masa.Auth.EntityFrameworkCore.Tests;
 /// 3. 按 SubjectId+SessionId 删除只删该浏览器会话——"踢整个浏览器"粒度可行；
 /// 4. TokenCleanupService 按 Expiration 清理、不分 Type——门户行到期自动消失，无需清理代码。
 /// 真实栈上的"踢人删行后 refresh 必须 invalid_grant"需运行环境，作为发布前手工验证项记录在
-/// online-user-kick_plan.md。
+/// docs/sso-online-user-kick.md 第 9 节。
 /// </summary>
 public class PersistedGrantStoreSmokeTests : IDisposable
 {

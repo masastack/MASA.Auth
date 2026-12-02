@@ -1,7 +1,6 @@
 ﻿// Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
-using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 
 namespace Masa.Auth.Web.Sso.Infrastructure.Services;
@@ -39,7 +38,6 @@ public class UserProfileService : IProfileService
                 var claimValues = await _authClient.UserService.GetClaimValuesAsync(userId);
                 foreach (var claimValue in claimValues)
                 {
-                    if (claimValue.Key == KickWatermark.GenerationClaim) continue;
                     AddOrUpdateClaims(context.IssuedClaims, new Claim(claimValue.Key, claimValue.Value), x => x.Type == claimValue.Key);
                 }
 
@@ -62,7 +60,7 @@ public class UserProfileService : IProfileService
     /// <c>200 + active:true</c> = 仍在线；<c>active:false + invalid_token</c> = 被踢（前端据此本地登出）；
     /// <c>expired_token</c> = 令牌自然过期，不算被踢（前端等下个周期拿到续期后的令牌再探测）。探测不走 <c>/connect/userinfo</c>——userinfo 每次
     /// 都会经 <c>GetProfileDataAsync</c> 打一次 Admin 的 profile RPC，且该调用无异常保护；心跳类读操作的依赖链
-    /// 应最短（SSO + Redis，不牵业务服务）。判定与 userinfo / introspection / actor_token 校验同源（见 §9.2）。
+    /// 应最短（SSO + Redis，不牵业务服务）。判定与 userinfo / introspection / actor_token 校验同源（响应约定见 docs/sso-online-user-kick.md 第 3 节）。
     ///
     /// 局限：**未接入闸门 1 的资源服务**只验 JWT 签名、不经 IS4，仍是"≤ AT 寿命"——Admin API 已在
     /// MixedBearerAuthentication 里接入同一判据（Contracts 的 KickWatermark）实现"下一次调用即 401"。
@@ -135,7 +133,6 @@ public class UserProfileService : IProfileService
                 {
                     foreach (var item in authUser.ClaimData)
                     {
-                        if (item.Key == KickWatermark.GenerationClaim) continue;
                         AddOrUpdateClaims(context.IssuedClaims, new Claim(item.Key, item.Value), x => x.Type == item.Key);
                     }
                 }

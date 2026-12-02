@@ -307,6 +307,112 @@ public class OnlineUserSessionTests : IAsyncLifetime
         Assert.Equal(Guid.Parse(SubA), Assert.Single(users).UserId);
     }
 
+    [Fact]
+    public async Task LoginIp_IsSplitFromTheDeviceLabel_ForPortalWebAndAppSessions()
+    {
+        // 登录 IP 与设备标签共用 Description 列：门户行写一份，同 sid 下各客户端的会话沿用它；App 行（无门户行）自带一份
+        using var db = new SqliteAuthDb();
+        var portal = Row("sso-session:x:sid-x", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-x", Now.AddHours(-1), Now.AddDays(30));
+        Set(portal, nameof(PersistedGrant.Description), "masa-device:Chrome · Windows|203.0.113.7");
+        var webClient = Row("rt-x-web", "refresh_token", SubX, "webapp", "sid-x", Now.AddHours(-1), Now.AddDays(10));
+        var app = Row("rt-x-app", "refresh_token", SubX, "app1", null, Now.AddMinutes(-5), Now.AddDays(10));
+        Set(app, nameof(PersistedGrant.Description), "masa-device:|2001:db8::1"); // 没有可识别的标签，只有 IP
+        db.Context.Set<PersistedGrant>().AddRange(portal, webClient, app);
+        await db.Context.SaveChangesAsync();
+
+        var sessions = Assert.Single(await BuildWithAsync(db)).Sessions;
+
+        var portalSession = sessions.Single(s => s.IsPortal);
+        Assert.Equal("Chrome · Windows", portalSession.DeviceSummary);
+        Assert.Equal("203.0.113.7", portalSession.LoginIp);
+        var web = sessions.Single(s => s.ClientId == "webapp");
+        Assert.Equal("Chrome · Windows", web.DeviceSummary);
+        Assert.Equal("203.0.113.7", web.LoginIp);
+        var appSession = sessions.Single(s => s.ClientId == "app1");
+        Assert.Null(appSession.DeviceSummary);
+        Assert.Equal("2001:db8::1", appSession.LoginIp);
+    }
+
+    [Fact]
+    public async Task LoginIp_LegacyRowsWithoutIp_KeepTheirLabel_AndHaveNoIp()
+    {
+        // 升级前落库的行只写了标签（不带 '|'）：标签照旧显示，LoginIp 为空，不能因为新格式而丢标签
+        using var db = new SqliteAuthDb();
+        var portal = Row("sso-session:x:sid-x", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-x", Now.AddHours(-1), Now.AddDays(30));
+        Set(portal, nameof(PersistedGrant.Description), "masa-device:Edge · Windows");
+        var app = Row("rt-x-app", "refresh_token", SubX, "app1", null, Now.AddMinutes(-5), Now.AddDays(10));
+        Set(app, nameof(PersistedGrant.Description), "masa-device:OkHttp · Android");
+        db.Context.Set<PersistedGrant>().AddRange(portal, app);
+        await db.Context.SaveChangesAsync();
+
+        var sessions = Assert.Single(await BuildWithAsync(db)).Sessions;
+
+        var portalSession = sessions.Single(s => s.IsPortal);
+        Assert.Equal("Edge · Windows", portalSession.DeviceSummary);
+        Assert.Null(portalSession.LoginIp);
+        var appSession = sessions.Single(s => !s.IsPortal);
+        Assert.Equal("OkHttp · Android", appSession.DeviceSummary);
+        Assert.Null(appSession.LoginIp);
+    }
+
+    [Fact]
+    public async Task LoginIp_RowsWithoutDeviceInformation_HaveNeitherLabelNorIp()
+    {
+        // 没有 Description、或 Description 不是设备描述（缺前缀）：两项都为空，也不会把残留内容当成 IP 回显
+        using var db = new SqliteAuthDb();
+        var noDescription = Row("rt-x-1", "refresh_token", SubX, "app1", null, Now.AddMinutes(-5), Now.AddDays(10));
+        var foreign = Row("rt-y-1", "refresh_token", SubY, "app1", null, Now.AddMinutes(-6), Now.AddDays(10));
+        Set(foreign, nameof(PersistedGrant.Description), "Chrome · Windows|203.0.113.7");
+        db.Context.Set<PersistedGrant>().AddRange(noDescription, foreign);
+        await db.Context.SaveChangesAsync();
+
+        var users = await BuildWithAsync(db);
+
+        Assert.Equal(2, users.Count);
+        Assert.All(users.SelectMany(u => u.Sessions), s =>
+        {
+            Assert.Null(s.DeviceSummary);
+            Assert.Null(s.LoginIp);
+        });
+    }
+
+    [Fact]
+    public async Task LoginIp_AfterRotation_ComesFromTheLiveRowAndKeepsTheLoginTimeValue()
+    {
+        // IS4 轮换沿用同一份 Description：续期不更新 IP，列表里始终是登录时刻的值
+        using var db = new SqliteAuthDb();
+        var consumed = Row("rt-old", "refresh_token", SubX, "app1", null, Now.AddHours(-3), Now.AddDays(10), consumed: Now.AddHours(-1));
+        Set(consumed, nameof(PersistedGrant.Description), "masa-device:OkHttp · Android|198.51.100.4");
+        var alive = Row("rt-new", "refresh_token", SubX, "app1", null, Now.AddHours(-3), Now.AddDays(10));
+        Set(alive, nameof(PersistedGrant.Description), "masa-device:OkHttp · Android|198.51.100.4");
+        db.Context.Set<PersistedGrant>().AddRange(consumed, alive);
+        await db.Context.SaveChangesAsync();
+
+        var session = Assert.Single(Assert.Single(await BuildWithAsync(db)).Sessions);
+
+        Assert.Equal("198.51.100.4", session.LoginIp);
+        Assert.Equal(Now.AddHours(-3), session.LoginTime);
+    }
+
+    [Fact]
+    public void LoginIp_IsAnOptionalPayloadField_SoOlderPayloadsStillDeserialize()
+    {
+        // init 且可空：新字段随 JSON 输出；旧载荷（没有该字段）照常反序列化，字段为空
+        var options = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var dto = new UserSessionDto("sid", "webapp", "Web", ClientTypes.Web, OnlineUserConsts.ChannelWeb, Now, Now, false)
+        {
+            DeviceSummary = "Chrome · Windows",
+            LoginIp = "203.0.113.7"
+        };
+
+        var json = System.Text.Json.JsonSerializer.Serialize(dto, options);
+        Assert.Contains("\"loginIp\":\"203.0.113.7\"", json);
+        Assert.Equal("203.0.113.7", System.Text.Json.JsonSerializer.Deserialize<UserSessionDto>(json, options)!.LoginIp);
+
+        var older = System.Text.Json.JsonSerializer.Serialize(new { dto.SessionId, dto.ClientId, dto.ClientName, dto.ClientType, dto.Channel, dto.LoginTime, dto.LastRenewedAt, dto.IsPortal, dto.DeviceSummary }, options);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<UserSessionDto>(older, options)!.LoginIp);
+    }
+
     sealed class CommandCapture : DbCommandInterceptor
     {
         readonly List<string> _statements = new();
@@ -401,7 +507,7 @@ public class OnlineUserSessionTests : IAsyncLifetime
     public async Task KickFilter_AlsoDeletesReferenceTokenRows()
     {
         // reference_token（AccessTokenType=Reference 客户端签发的 opaque AT）行随踢人一并删除：
-        // 资源端走 introspection，下一次校验即 inactive——"踢人即时 401"（L3，见 plan 文档 §7/§8）的依据就是这行删除。
+        // 资源端走 introspection，下一次校验即 inactive——Reference 令牌"踢人即时 401"（见 docs/sso-online-user-kick.md 第 6 节）的依据就是这行删除。
         // FilterForKick 是排除式过滤（只排除 user_consent），新 grant 类型默认被删，对踢人更安全
         _db.Context.Set<PersistedGrant>().Add(
             Row("ref-a1", "reference_token", SubA, "secureapp", "sid-1", Now.AddMinutes(-5), Now.AddMinutes(55)));

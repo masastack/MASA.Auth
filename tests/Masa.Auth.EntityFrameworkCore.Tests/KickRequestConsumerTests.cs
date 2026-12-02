@@ -38,7 +38,7 @@ public class KickRequestConsumerTests
 
     static StreamEntry Entry(params KickTarget[] targets)
     {
-        var message = new KickRequestMessage(Sub, targets.ToList(), Guid.NewGuid(), DateTime.UtcNow);
+        var message = new KickRequestMessage(Sub, targets.ToList(), DateTime.UtcNow);
         return new StreamEntry(EntryId, new[] { new NameValueEntry("message", JsonSerializer.Serialize(message)) });
     }
 

@@ -62,7 +62,28 @@ public class KickWatermarkTests
         string?[] rawValues, long? expected)
         => Assert.Equal(expected, KickWatermark.Latest(rawValues));
 
-    // ---------------------------------------------------------------- 令牌判定（auth_time 与水位线）
+    // ---------------------------------------------------------------- 令牌侧完整判定（单客户端撤销 + App 会话规则 + sid / sub 水位线取较晚者）
+
+    [Theory]
+    [InlineData(true, "browser", null, null, 300L, true)]           // 单客户端撤销：不看时间
+    [InlineData(false, "browser", null, null, 100L, false)]         // 没有任何标记
+    [InlineData(false, "browser", 200_000L, null, 199L, true)]      // sid 级水位线晚于登录
+    [InlineData(false, "browser", 200_000L, null, 200L, false)]     // 同一秒：按未被踢
+    [InlineData(false, "browser", null, 200_000L, 199L, true)]      // sub 级水位线（踢全部）
+    [InlineData(false, null, null, 200_000L, 199L, true)]           // 没有 sid 的旧令牌：sub 级照样命中
+    [InlineData(false, "browser", 100_000L, 500_000L, 300L, true)]  // 取较晚者：sub 级更晚
+    [InlineData(false, "browser", 500_000L, 100_000L, 300L, true)]  // 取较晚者：sid 级更晚
+    [InlineData(false, "browser", 100_000L, 200_000L, 300L, false)] // 两个都早于登录
+    [InlineData(false, "app:one", 200_999L, null, 999L, true)]      // App 会话有 sid 级标记即被踢，不比较时间
+    [InlineData(false, "app:one", null, 200_000L, 200L, false)]     // sub 级标记不触发 App 规则：同一秒重登不被误伤
+    [InlineData(false, "app:one", null, 200_000L, 201L, false)]     // 踢全部之后新登录的 App 会话照常通过
+    [InlineData(false, "app:one", null, 200_000L, 199L, true)]      // 但早于 sub 级水位线的 App 登录仍被踢
+    [InlineData(false, "browser", 200_000L, null, null, false)]     // 缺 auth_time：时间比较 fail-open
+    [InlineData(false, "app:one", 200_000L, null, null, true)]      // 缺 auth_time 时 App 的 sid 标记规则照样生效（不看时间）
+    public void IsSessionRevoked_combines_the_client_marker_the_app_rule_and_the_later_of_both_watermarks(
+        bool clientRevoked, string? sid, long? sessionKickedAtMs, long? subjectKickedAtMs, long? authTimeSeconds, bool expected)
+        => Assert.Equal(expected, KickWatermark.IsSessionRevoked(
+            clientRevoked, sid, sessionKickedAtMs, subjectKickedAtMs, authTimeSeconds));
 
     // ---------------------------------------------------------------- IsActiveAsync 钩子
 
@@ -109,20 +130,64 @@ public class KickWatermarkTests
     }
 
     [Fact]
-    public async Task Lookup_receives_the_sid_and_sub_of_the_token()
+    public async Task Sid_level_and_subject_level_watermarks_are_read_separately()
     {
-        string? seenSid = null, seenSub = null;
+        // 两个水位线必须分开读：App 会话上"有 sid 标记即被踢"的规则只看 sid 级，不能被 sub 级（踢全部）触发
+        var lookups = new List<(string? Sid, string? Sub)>();
         var service = NewService(new FakeReader((sid, sub) =>
         {
-            seenSid ??= sid;
-            seenSub ??= sub;
+            lookups.Add((sid, sub));
             return null;
         }));
 
         await service.IsActiveAsync(Context(AccessTokenValidation, sub: "user-1", sid: "sid-1"));
 
-        Assert.Equal("sid-1", seenSid);
-        Assert.Null(seenSub); // no subject-level timestamp read
+        Assert.Equal(2, lookups.Count);
+        Assert.Contains(("sid-1", (string?)null), lookups);
+        Assert.Contains(((string?)null, "user-1"), lookups);
+    }
+
+    [Fact]
+    public async Task Subject_level_watermark_hits_tokens_of_any_session_including_tokens_without_a_sid()
+    {
+        // 踢全部只写 sub 级水位线：不管令牌带不带 sid、属于哪个浏览器会话，早于它登录的令牌都失效
+        var service = NewService(new FakeReader((_, sub) => sub == "user-1" ? 2_000_000L : null));
+
+        var withSid = Context(AccessTokenValidation, sid: "browser-b", authTime: 1_000);
+        var withoutSid = Context(AccessTokenValidation, sid: null, authTime: 1_000);
+        var otherUser = Context(AccessTokenValidation, sub: "user-2", sid: "browser-b", authTime: 1_000);
+        var sameSecond = Context(AccessTokenValidation, sid: "browser-b", authTime: 2_000);
+        foreach (var context in new[] { withSid, withoutSid, otherUser, sameSecond })
+        {
+            await service.IsActiveAsync(context);
+        }
+
+        Assert.False(withSid.IsActive);
+        Assert.False(withoutSid.IsActive);
+        Assert.True(otherUser.IsActive);
+        Assert.True(sameSecond.IsActive); // 与踢人同一秒重新登录：不误伤
+    }
+
+    [Fact]
+    public async Task App_session_is_inactive_after_its_own_sid_marker_but_a_later_login_survives_the_subject_watermark()
+    {
+        // sid 级标记：该 App 登录被单独踢过，有标记即被踢（不比较时间，同一秒内签发的令牌也拦得住）
+        var single = NewService(new FakeReader((sid, _) => sid == "app:one" ? 2_000_999L : null));
+        var kicked = Context(AccessTokenValidation, sid: "app:one", authTime: 9_999);
+        var neighbour = Context(AccessTokenValidation, sid: "app:two", authTime: 1_000);
+        await single.IsActiveAsync(kicked);
+        await single.IsActiveAsync(neighbour);
+        Assert.False(kicked.IsActive);
+        Assert.True(neighbour.IsActive);
+
+        // sub 级水位线（踢全部）：只按时间比较，不触发 App 规则，踢全部之后新登录的 App 会话不能被拦下
+        var all = NewService(new FakeReader((_, sub) => sub == "user-1" ? 2_000_000L : null));
+        var earlier = Context(AccessTokenValidation, sid: "app:old", authTime: 1_999);
+        var later = Context(AccessTokenValidation, sid: "app:new", authTime: 2_001);
+        await all.IsActiveAsync(earlier);
+        await all.IsActiveAsync(later);
+        Assert.False(earlier.IsActive);
+        Assert.True(later.IsActive);
     }
 
     [Fact]
@@ -260,7 +325,6 @@ public class KickWatermarkTests
     static IsActiveContext Context(string caller, string? sub = "user-1", string? sid = null, long? authTime = 1_000)
     {
         var claims = new List<Claim>();
-        claims.Add(new Claim(KickWatermark.GenerationClaim, "0"));
         if (sub != null)
         {
             claims.Add(new Claim("sub", sub));
@@ -286,7 +350,6 @@ public class KickWatermarkTests
 
     sealed class FakeReader : IKickWatermarkReader
     {
-        public Task<string?> GetGenerationAsync(string sub) => Task.FromResult<string?>(null);
         public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => Task.FromResult((sub, sid, clientId) == ("user-1", "browser", "a"));
         readonly Func<string?, string?, long?> _lookup;
 

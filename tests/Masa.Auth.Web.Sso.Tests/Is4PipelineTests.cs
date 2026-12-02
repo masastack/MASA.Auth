@@ -52,19 +52,6 @@ public class Is4PipelineTests
     // ---------------------------------------------------------------- 客户端认证
 
     [Fact]
-    public async Task FullKick_RejectsExistingJwtAndAcceptsImmediateRelogin()
-    {
-        using var host = new Host();
-        var old = await host.LoginAsActorAsync();
-        Assert.Equal("0", new JsonWebToken(old).GetClaim("masa_login_generation").Value);
-        host.Kick.Generation = "new-login-generation";
-        Assert.True((await host.ValidateAccessTokenAsync(old)).IsError);
-        var fresh = await host.LoginAsActorAsync();
-        Assert.Equal(host.Kick.Generation, new JsonWebToken(fresh).GetClaim("masa_login_generation").Value);
-        Assert.False((await host.ValidateAccessTokenAsync(fresh)).IsError);
-    }
-
-    [Fact]
     public async Task Client_registered_with_both_a_shared_secret_and_a_jwk_still_authenticates_by_shared_secret()
     {
         using var host = new Host();
@@ -350,6 +337,46 @@ public class Is4PipelineTests
     }
 
     [Fact]
+    public async Task Refresh_token_issued_before_a_full_kick_is_rejected_at_the_token_endpoint_and_refreshing_keeps_the_login_time()
+    {
+        // 踢全部只写 sub 级水位线，令牌端点用 refresh_token 里存的 auth_time 与它比较：
+        // 续期不会刷新 auth_time（新令牌仍是原登录时刻），所以踢人之前续期出的令牌与 refresh_token 一并失效
+        using var host = new Host(jwtClientOfflineAccess: true);
+        var login = await host.RequestAsync(host.AssertionForm("domainidentity", scope: null));
+        Assert.True(login.Succeeded, login.Describe());
+        var refreshed = await host.RequestAsync(host.RefreshForm("domainidentity", login.RefreshToken!));
+        Assert.True(refreshed.Succeeded, refreshed.Describe());
+        Assert.Equal(
+            Payload(login.AccessToken!).GetProperty("auth_time").GetInt64(),
+            Payload(refreshed.AccessToken!).GetProperty("auth_time").GetInt64());
+
+        host.Kick.BySubject[ActorId.ToString()] = NowMs(TimeSpan.FromMinutes(1));
+
+        Assert.True((await host.ValidateAccessTokenAsync(refreshed.AccessToken!)).IsError);
+        var afterKick = await host.RequestAsync(host.RefreshForm("domainidentity", refreshed.RefreshToken!));
+        Assert.False(afterKick.Succeeded);
+        Assert.Equal("invalid_grant", afterKick.Error);
+    }
+
+    [Fact]
+    public async Task Login_after_an_earlier_kick_can_use_and_refresh_its_tokens_without_any_rebinding()
+    {
+        // 水位线 30 天 TTL 内一直在：被踢后重新登录的凭证（auth_time 晚于水位线）必须能用、能续期，
+        // 登录路径上没有"绑定当前登录态"这一步，签出的令牌里也没有任何额外的登录态 claim
+        using var host = new Host(jwtClientOfflineAccess: true);
+        host.Kick.BySubject[ActorId.ToString()] = NowMs(TimeSpan.FromHours(-1));
+
+        var login = await host.RequestAsync(host.AssertionForm("domainidentity", scope: null));
+        Assert.True(login.Succeeded, login.Describe());
+        Assert.False(Payload(login.AccessToken!).TryGetProperty("masa_login_generation", out _));
+        Assert.False((await host.ValidateAccessTokenAsync(login.AccessToken!)).IsError);
+
+        var refreshed = await host.RequestAsync(host.RefreshForm("domainidentity", login.RefreshToken!));
+        Assert.True(refreshed.Succeeded, refreshed.Describe());
+        Assert.False((await host.ValidateAccessTokenAsync(refreshed.AccessToken!)).IsError);
+    }
+
+    [Fact]
     public async Task Kick_of_another_user_does_not_affect_the_token()
     {
         using var host = new Host();
@@ -495,7 +522,7 @@ public class Is4PipelineTests
         // IS4 源码：TokenValidator 捕获 SecurityTokenExpiredException → ExpiredToken。
         // 注意 IS4 的 TokenValidationParameters 未设置 ClockSkew（默认 5 分钟）：刚过期的令牌在 5 分钟内仍判 active，
         // 因此这里用负寿命签发（exp 在 1 小时前，超出 skew 窗口）而不是等真实过期。
-        // 若 IS4 行为变化导致本断言失败，须同步修订 §9.2 的响应表与前端约定，不能只改测试。
+        // 若 IS4 行为变化导致本断言失败，须同步修订 docs/sso-online-user-kick.md 第 3 节的响应表与前端约定，不能只改测试。
         using var host = new Host();
         var token = host.IssueExpiredJwt();
 
@@ -521,7 +548,7 @@ public class Is4PipelineTests
     public void Session_status_route_is_the_cross_repo_contract_literal()
     {
         // 与 Stack.Components 的 SessionRevocationWatcher.SessionStatusPath 是同一个字面量，改路径必须两个仓库一起改。
-        // 不一致时探测拿到 404 被当作"未知"放行——不报错，只是被踢的空闲页签永远不会被探测带走（online-user-kick_plan.md §9.2）
+        // 不一致时探测拿到 404 被当作"未知"放行——不报错，只是被踢的空闲页签永远不会被探测带走（见 docs/sso-online-user-kick.md 第 3 节）
         var route = typeof(SessionStatusController)
             .GetCustomAttributes(typeof(Microsoft.AspNetCore.Mvc.RouteAttribute), inherit: false)
             .Cast<Microsoft.AspNetCore.Mvc.RouteAttribute>()
@@ -680,6 +707,14 @@ public class Is4PipelineTests
 
             return form;
         }
+
+        public Dictionary<string, string?> RefreshForm(string clientId, string refreshToken) => new()
+        {
+            ["grant_type"] = "refresh_token",
+            ["client_id"] = clientId,
+            ["client_secret"] = ClientSecret,
+            ["refresh_token"] = refreshToken
+        };
 
         /// <summary>经真实管线以"密码登录"（amr=pwd）为管理员签出 access token，作为 actor_token 使用。</summary>
         public async Task<string> LoginAsActorAsync()
@@ -866,8 +901,6 @@ public class Is4PipelineTests
     /// <summary>与 <see cref="SsoKickWatermark.GetKickedAtMsAsync"/> 同语义：sid / sub 两个水位线取较晚者。</summary>
     sealed class StubKickWatermark : IKickWatermarkReader
     {
-        public string? Generation { get; set; }
-        public Task<string?> GetGenerationAsync(string sub) => Throw ? throw new InvalidOperationException("redis down") : Task.FromResult(BySubject.TryGetValue(sub, out var version) ? version.ToString() : Generation);
         public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => Task.FromResult(false);
         public Dictionary<string, long> BySubject { get; } = new();
 

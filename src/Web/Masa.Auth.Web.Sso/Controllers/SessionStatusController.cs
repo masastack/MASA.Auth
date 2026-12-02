@@ -22,7 +22,7 @@ namespace Masa.Auth.Web.Sso.Controllers;
 /// 路径有意不在 /connect/ 下：/connect/ 是 OIDC 协议端点命名空间，本端点是自定义契约。
 /// 跨域：SSO 自身在 Release 下不处理 CORS（Program.cs 只有 #if DEBUG 的 AllowAllOrigins 全放行），
 /// 浏览器跨域调用本端点（带 Authorization 头，必先预检）要靠网关放行，且网关规则须覆盖本路径（它不在 /connect/ 下），
-/// 见 online-user-kick_plan.md §9.2。
+/// 预检验证清单见 docs/sso-online-user-kick.md。
 /// 这个路径同时是与 Stack.Components（SessionRevocationWatcher.SessionStatusPath）之间的契约，两边必须一起改。
 ///
 /// 安全：只回答"调用方自己的令牌是否仍有效"，不接收任何 sub / sid 参数，没有枚举他人会话的面；

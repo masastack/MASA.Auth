@@ -9,6 +9,12 @@ namespace Masa.Auth.Web.Sso.Infrastructure.Validations;
 
 public class CustomTokenRequestValidator : ICustomTokenRequestValidator
 {
+    // 旧版 grant_type=impersonation（已过时，但 Program.cs 仍在注册它的验证器）。
+    // 常量带 [Obsolete]，在这里集中抑制一次警告，下面的单活判定用这个名字。
+#pragma warning disable CS0618
+    const string LegacyImpersonationGrantType = MasaGrantType.IMPERSONATION;
+#pragma warning restore CS0618
+
     readonly PersistedGrantDbContext _persistedGrantDbContext;
     readonly ILogger<CustomTokenRequestValidator> _logger;
     readonly IKickWatermarkReader _revocations;
@@ -39,22 +45,23 @@ public class CustomTokenRequestValidator : ICustomTokenRequestValidator
             }
         }
 
-        // Only a new authenticated user grant may bind the current generation. Never
-        // promote a stored code, device code or refresh token to the latest generation.
-        else if (request.GrantType != "urn:ietf:params:oauth:grant-type:device_code" && request.Subject != null)
-            await _revocations.BindAsync(request.Subject);
-
         if (request.GrantType == OidcConstants.GrantTypes.RefreshToken)
         {
-            // IS4 does not populate the request sid on refresh. Carry the same login id
-            // into replacement tokens even when UpdateAccessTokenClaimsOnRefresh is set.
+            // IS4 does not populate the request sid on refresh. Carry the sid of the original login (browser session
+            // or App session) into the renewed tokens even when UpdateAccessTokenClaimsOnRefresh is set, so session-level
+            // kicks (sid watermark) still match them. auth_time is unchanged by a refresh, which is what the sub-level
+            // watermark compares against.
             if (string.IsNullOrEmpty(request.SessionId) && !string.IsNullOrEmpty(request.RefreshToken?.SessionId))
                 request.SessionId = request.RefreshToken.SessionId;
 
             await PruneConsumedRefreshTokensAsync(request);
         }
         else if (string.IsNullOrEmpty(request.SessionId) && request.ValidatedResources?.Resources?.OfflineAccess == true
-                 && request.GrantType is not ("authorization_code" or "urn:ietf:params:oauth:grant-type:device_code" or MasaGrantType.TOKEN_EXCHANGE)
+                 // 不参与单活的授权类型：浏览器 code / device 流（有 sid，属于 Web 渠道），以及两种管理员模拟——
+                 // 模拟签发的 subject 是被模拟者，但这不是被模拟者自己的登录，不能顶掉对方真实的 App 会话
+                 // （旧版 impersonation 与 RFC 8693 token-exchange 同理，漏掉任何一个，模拟就会把对方踢下线）
+                 && request.GrantType is not ("authorization_code" or "urn:ietf:params:oauth:grant-type:device_code"
+                     or MasaGrantType.TOKEN_EXCHANGE or LegacyImpersonationGrantType)
                  && request.Subject?.FindFirst(JwtClaimTypes.Subject) != null)
         {
             // Single-active: this login replaces the previous login of the same user on the same client.

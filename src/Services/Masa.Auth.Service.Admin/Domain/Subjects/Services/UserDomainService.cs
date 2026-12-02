@@ -79,7 +79,9 @@ public class UserDomainService : DomainService
 
         await _webhookDomainService.TriggerAsync(WebhookEvent.AddUser, user);
     }
-    public async Task UpdateAsync(User user)
+    //UpdateAsync / RemoveAsync 是 virtual：收尾要走 BackgroundJobManager（静态）和 Webhook，命令处理器的单元测试
+    //用不起来，测试里继承后只保留“落库”部分，验证处理器自己的逻辑（例如停用、删除之后踢人）。
+    public virtual async Task UpdateAsync(User user)
     {
         var (_, exception) = await VerifyRepeatAsync(user.PhoneNumber, user.Email, user.IdCard, user.Account, user.Id);
         if (exception != null)
@@ -176,7 +178,7 @@ public class UserDomainService : DomainService
         await _cacheClient.SetListAsync(map);
     }
 
-    public async Task RemoveAsync(Guid userId)
+    public virtual async Task RemoveAsync(Guid userId)
     {
         var user = await _userRepository.GetDetailAsync(userId);
 

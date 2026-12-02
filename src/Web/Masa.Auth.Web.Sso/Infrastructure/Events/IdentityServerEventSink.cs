@@ -12,8 +12,8 @@ namespace Masa.Auth.Web.Sso.Infrastructure.Events;
 /// IS4 的 StoreAsync 天然按 Key upsert，重复触发（如同 sid 重认证）不会主键冲突。
 /// ROPC 等 token-only 登录没有浏览器会话（sid 为空），不写门户行——它们的会话
 /// 由 refresh_token 行承载。
-/// 门户行的删除：主动登出在 AccountController.Logout 里按 sid 精确删除；踢人由 Admin 直接删行；
-/// 其他登出路径（如 front-channel）留下的行由 Expiration + TokenCleanup 兜底清理。
+/// 门户行的删除：主动登出时由 LogoutSessionTerminator 随整个浏览器会话的 grant 一并按 (sub, sid) 删除；
+/// 踢人由 Admin 直接删行；其他登出路径（如 front-channel）留下的行由 Expiration + TokenCleanup 兜底清理。
 /// </summary>
 public class IdentityServerEventSink : IEventSink
 {
@@ -25,7 +25,8 @@ public class IdentityServerEventSink : IEventSink
     public IdentityServerEventSink(
         ILogger<IdentityServerEventSink> logger,
         IUserSession userSession,
-        IPersistedGrantStore persistedGrantStore, IHttpContextAccessor? http = null)
+        IPersistedGrantStore persistedGrantStore,
+        IHttpContextAccessor? http = null)
     {
         _logger = logger;
         _userSession = userSession;
@@ -62,11 +63,15 @@ public class IdentityServerEventSink : IEventSink
                             ClientId = OnlineUserConsts.PortalSessionType,
                             SessionId = sessionId,
                             CreationTime = now,
-                            Description = OnlineUser.LoginDevice.Description(_http?.HttpContext?.Request.Headers.UserAgent.ToString()),
-                            // 服务器无法感知浏览器会话 Cookie 的实际生命周期（记住我 30 天 /
-                            // 会话 Cookie 随浏览器关闭失效），统一按最长寿命给 TTL；
+                            // 设备标签 + 登录时刻的来源 IP（同一行 Description，格式见 DeviceDescription）；
+                            // 同 sid 下各客户端的会话明细都从这一行取设备信息。门户行在重新认证时按 Key upsert，IP 随之更新
+                            Description = OnlineUser.LoginDevice.Description(
+                                _http?.HttpContext?.Request.Headers.UserAgent.ToString(),
+                                _http?.HttpContext?.Connection.RemoteIpAddress),
+                            // 服务器无法感知浏览器会话 Cookie 的实际生命周期（"记住我"的最长寿命 /
+                            // 会话 Cookie 随浏览器关闭失效），统一按 Cookie 最长寿命（OnlineUserConsts.SsoCookieMaxLifetime）给 TTL；
                             // 关闭浏览器未登出的行会留到 TTL 到期，期间在 Admin 列表里表现为"仍有存活会话"（可被踢）
-                            Expiration = now.AddDays(OnlineUserConsts.PortalSessionLifetimeDays),
+                            Expiration = now.Add(OnlineUserConsts.PortalSessionLifetime),
                             // Data 列非空；门户行没有需要持久化的负载
                             Data = "{}"
                         });
