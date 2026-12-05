@@ -23,9 +23,9 @@ public class ProjectService : ServiceBase
         return query.Result;
     }
 
-    private async Task<List<ProjectDto>> GetUIAndMenusAsync(IEventBus eventBus)
+    private async Task<List<ProjectDto>> GetUIAndMenusAsync(IEventBus eventBus, [FromQuery] string? clientId)
     {
-        var query = new ProjectUIAppListQuery();
+        var query = new ProjectUIAppListQuery(clientId);
         await eventBus.PublishAsync(query);
         return query.Result;
     }
