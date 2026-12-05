@@ -3,7 +3,7 @@
 
 namespace Masa.Auth.Service.Admin.Application.Projects.Queries;
 
-public record ProjectUIAppListQuery : Query<List<ProjectDto>>
+public record ProjectUIAppListQuery(string? ClientId = null) : Query<List<ProjectDto>>
 {
     public override List<ProjectDto> Result { get; set; } = new();
 }
