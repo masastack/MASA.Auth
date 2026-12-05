@@ -45,16 +45,14 @@ public class QueryHandler
     {
         query.Result = await GetProjectDtoListAsync(_multiEnvironmentUserContext.Environment, AppTypes.UI);
 
-        // 指定 clientId 时，按应用的全局导航可见性配置（GlobalNavVisible）过滤不可见的应用
+        // 指定 clientId 时，仅保留关联了该 clientId 的应用（GlobalNavVisible 中 ClientId 匹配且可见）
         if (!string.IsNullOrEmpty(query.ClientId))
         {
-            var appIds = query.Result.SelectMany(p => p.Apps).Select(a => a.Identity).Distinct().ToList();
-            var hideAppIds = await GetHiddenAppIdsAsync(appIds, query.ClientId);
-            if (hideAppIds.Count > 0)
-            {
-                query.Result.ForEach(p => p.Apps.RemoveAll(a => hideAppIds.Contains(a.Identity)));
-                query.Result.RemoveAll(p => p.Apps.Count == 0);
-            }
+            var clientNavVisibles = await _globalNavVisibleRepository.GetListAsync(x => x.ClientId == query.ClientId && x.Visible);
+            var clientAppIds = clientNavVisibles.Select(x => x.AppId).ToHashSet();
+
+            query.Result.ForEach(p => p.Apps.RemoveAll(a => !clientAppIds.Contains(a.Identity)));
+            query.Result.RemoveAll(p => p.Apps.Count == 0);
         }
 
         var menuPermissions = await _permissionRepository.GetListAsync(p => p.Enabled && (p.Type == PermissionTypes.Menu
@@ -214,25 +212,15 @@ public class QueryHandler
 
     private async Task RemoveInvisibleMenu(string clientId, List<Permission> menuPermissions)
     {
-        var appIds = menuPermissions.Select(p => p.AppId).Distinct().ToList();
-        var hideAppIds = await GetHiddenAppIdsAsync(appIds, clientId);
+        var appIds = menuPermissions.Select(p => p.AppId).Distinct();
+        var appNavVisibles = await _globalNavVisibleRepository.GetListAsync(x => appIds.Contains(x.AppId));
 
-        menuPermissions.RemoveAll(x => hideAppIds.Contains(x.AppId));
-    }
-
-    /// <summary>
-    /// 根据全局导航可见性配置，获取对指定 client 不可见的应用标识集合
-    /// </summary>
-    private async Task<HashSet<string>> GetHiddenAppIdsAsync(IEnumerable<string> appIds, string clientId)
-    {
-        var appIdList = appIds.ToList();
-        var appNavVisibles = await _globalNavVisibleRepository.GetListAsync(x => appIdList.Contains(x.AppId));
-
-        return appNavVisibles
+        var hideAppIds = appNavVisibles
             .GroupBy(x => x.AppId)
             .Where(appGroup => ShouldHideApp(appGroup, clientId))
-            .Select(group => group.Key)
-            .ToHashSet();
+            .Select(group => group.Key);
+
+        menuPermissions.RemoveAll(x => hideAppIds.Contains(x.AppId));
 
         bool ShouldHideApp(IGrouping<string, GlobalNavVisible> appGroup, string clientId)
         {
