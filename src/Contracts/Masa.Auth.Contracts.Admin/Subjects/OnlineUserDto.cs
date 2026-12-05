@@ -16,6 +16,12 @@ public record OnlineUserDto(
     string Account,
     string DisplayName,
     string Avatar,
+    /// <summary>
+    /// 会话数：**会话组数**，即浏览器会话（SessionId，sid）与 App 登录（app: sid）的去重个数，
+    /// 与界面「浏览器会话 (n) / App 会话 (n)」两个分组头之和一致。
+    /// 不等于 <see cref="Sessions"/> 的行数：同一 sid 下门户行与每个客户端各占一行，所以一次登录进入
+    /// N 个客户端时这里是 1、明细是 N + 1。也不等于踢人返回的 RemovedGrants（那是 grant 行数）。
+    /// </summary>
     int SessionCount,
     List<UserSessionDto> Sessions);
 

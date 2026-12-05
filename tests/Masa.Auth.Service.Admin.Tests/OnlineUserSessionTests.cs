@@ -121,6 +121,8 @@ public class OnlineUserSessionTests : IAsyncLifetime
 
         var userA = users.Single(u => u.UserId == Guid.Parse(SubA));
         Assert.Equal(4, userA.Sessions.Count); // web:webapp / web:webapp2 / web:门户 / app:app1
+        // 会话数是**会话组数**（sid 去重）：sid-1 下的门户行与两个客户端合为 1，再加一次 App 登录
+        Assert.Equal(2, userA.SessionCount);
 
         var portalSession = userA.Sessions.Single(s => s.ClientName == "SSO 门户");
         Assert.Equal(OnlineUserConsts.ChannelWeb, portalSession.Channel);
@@ -153,8 +155,85 @@ public class OnlineUserSessionTests : IAsyncLifetime
         // 闲置很久（10 小时前登录、从未续期）的用户照常列出：没有在线阈值，只看有没有存活会话
         var userB = users.Single(u => u.UserId == Guid.Parse(SubB));
         Assert.Single(userB.Sessions); // 过期行不计入
+        Assert.Equal(1, userB.SessionCount);
         // 排序：最近续期者优先
         Assert.Equal(userA.UserId, users[0].UserId);
+    }
+
+    [Fact]
+    public async Task SessionCount_IsOneForASingleLoginEvenWithPortalRowAndOneClient()
+    {
+        // 用户看到的那个场景（截图）：一次登录 = 门户行 + 一个客户端的 refresh_token 行。
+        // 明细是 2 行，但这是**一个**浏览器会话，会话数必须是 1，与弹窗里「浏览器会话 (1)」一致。
+        using var db = new SqliteAuthDb();
+        db.Context.Set<PersistedGrant>().AddRange(
+            Row("sso-session:x:sid-x", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-x", Now.AddMinutes(-3), Now.AddDays(30)),
+            Row("rt-x", "refresh_token", SubX, "webapp", "sid-x", Now.AddMinutes(-3), Now.AddDays(10)));
+        db.Context.Set<Client>().Add(new Client(ClientTypes.Web, "webapp", "Web 应用"));
+        await db.Context.SaveChangesAsync();
+
+        var user = Assert.Single(await BuildWithAsync(db));
+
+        Assert.Equal(1, user.SessionCount);
+        Assert.Equal(2, user.Sessions.Count); // 明细不变：门户行 + 客户端行
+    }
+
+    [Fact]
+    public async Task SessionCount_CountsBrowserSessionsNotClientRows()
+    {
+        // 同一 sid 下 3 个客户端：明细 4 行（门户 + 3 客户端），会话数仍是 1
+        using var db = new SqliteAuthDb();
+        var grants = db.Context.Set<PersistedGrant>();
+        grants.AddRange(
+            Row("sso-session:x:sid-x", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-x", Now.AddMinutes(-3), Now.AddDays(30)),
+            Row("rt-x-1", "refresh_token", SubX, "app1", "sid-x", Now.AddMinutes(-3), Now.AddDays(10)),
+            Row("rt-x-2", "refresh_token", SubX, "app2", "sid-x", Now.AddMinutes(-3), Now.AddDays(10)),
+            Row("rt-x-3", "refresh_token", SubX, "app3", "sid-x", Now.AddMinutes(-3), Now.AddDays(10)));
+        await db.Context.SaveChangesAsync();
+
+        var user = Assert.Single(await BuildWithAsync(db));
+
+        Assert.Equal(1, user.SessionCount);
+        Assert.Equal(4, user.Sessions.Count);
+    }
+
+    [Fact]
+    public async Task SessionCount_IsOneForAPortalOnlyUser()
+    {
+        // 只登门户、没有进入任何带 offline_access 的客户端：门户行是唯一记录，会话数 1（不能变成 0）
+        using var db = new SqliteAuthDb();
+        db.Context.Set<PersistedGrant>().Add(
+            Row("sso-session:x:sid-x", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-x", Now.AddMinutes(-3), Now.AddDays(30)));
+        await db.Context.SaveChangesAsync();
+
+        var user = Assert.Single(await BuildWithAsync(db));
+
+        Assert.Equal(1, user.SessionCount);
+        Assert.Equal(1, user.Sessions.Count);
+        Assert.True(Assert.Single(user.Sessions).IsPortal);
+    }
+
+    [Fact]
+    public async Task SessionCount_AddsUpSeparateBrowsersAndAppLogins()
+    {
+        // 两个浏览器各登录一个客户端 + 两次 App 登录（各自独立的 app: sid）→ 4 个会话
+        using var db = new SqliteAuthDb();
+        var grants = db.Context.Set<PersistedGrant>();
+        grants.AddRange(
+            Row("sso-session:x:sid-1", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-1", Now.AddMinutes(-9), Now.AddDays(30)),
+            Row("rt-x-w1", "refresh_token", SubX, "webapp", "sid-1", Now.AddMinutes(-9), Now.AddDays(10)),
+            Row("sso-session:x:sid-2", OnlineUserConsts.PortalSessionType, SubX, OnlineUserConsts.PortalSessionType, "sid-2", Now.AddMinutes(-7), Now.AddDays(30)),
+            Row("rt-x-w2", "refresh_token", SubX, "webapp", "sid-2", Now.AddMinutes(-7), Now.AddDays(10)),
+            Row("rt-x-a1", "refresh_token", SubX, "app1", "app:first", Now.AddMinutes(-5), Now.AddDays(10)),
+            Row("rt-x-a2", "refresh_token", SubX, "app1", "app:second", Now.AddMinutes(-4), Now.AddDays(10)));
+        db.Context.Set<Client>().Add(new Client(ClientTypes.Web, "webapp", "Web 应用"));
+        db.Context.Set<Client>().Add(new Client(ClientTypes.Native, "app1", "手机 App"));
+        await db.Context.SaveChangesAsync();
+
+        var user = Assert.Single(await BuildWithAsync(db));
+
+        Assert.Equal(4, user.SessionCount); // 2 个浏览器 + 2 次 App 登录
+        Assert.Equal(6, user.Sessions.Count); // 明细：2 门户 + 2 浏览器客户端 + 2 App
     }
 
     [Fact]

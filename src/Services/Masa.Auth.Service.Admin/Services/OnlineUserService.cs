@@ -263,7 +263,10 @@ public class OnlineUserService : ServiceBase
                     portrait?.Account ?? s.SubjectId,
                     portrait?.DisplayName ?? string.Empty,
                     portrait?.Avatar ?? string.Empty,
-                    s.Sessions.Count,
+                    // 会话数以"浏览器会话 / App 登录"为单位（与界面分组头一致）：同一 sid 下的门户行与各客户端行合为 1，
+                    // 一次登录进入 N 个客户端仍是 1。不能用 s.Sessions.Count——那是明细行数，恒等于 N + 1（门户行自成一行）。
+                    // 这里的 SessionId 已被查询过滤为非空，Web 的浏览器 sid 与 App 的 app: sid 不会重名。
+                    s.Sessions.Select(x => x.SessionId).Distinct(StringComparer.Ordinal).Count(),
                     s.Sessions);
             })
             .ToList();
