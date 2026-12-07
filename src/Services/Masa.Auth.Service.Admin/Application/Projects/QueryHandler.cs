@@ -45,14 +45,20 @@ public class QueryHandler
     {
         query.Result = await GetProjectDtoListAsync(_multiEnvironmentUserContext.Environment, AppTypes.UI);
 
-        // 指定 clientId 时，仅保留关联了该 clientId 的应用（GlobalNavVisible 中 ClientId 匹配且可见）
         if (!string.IsNullOrEmpty(query.ClientId))
         {
-            var clientNavVisibles = await _globalNavVisibleRepository.GetListAsync(x => x.ClientId == query.ClientId && x.Visible);
-            var clientAppIds = clientNavVisibles.Select(x => x.AppId).ToHashSet();
+            var data = await _globalNavVisibleRepository.GetListAsync();
+            if (data == null || !data.Any()) return;
 
-            query.Result.ForEach(p => p.Apps.RemoveAll(a => !clientAppIds.Contains(a.Identity)));
-            query.Result.RemoveAll(p => p.Apps.Count == 0);
+            var denyAppIds = data.Where(x => !x.Visible || x.Visible && x.ClientId != query.ClientId).Select(x => x.AppId).ToHashSet();
+            var allowAppIds = data.Where(x => x.Visible && x.ClientId == query.ClientId).Select(x => x.AppId).ToHashSet();
+            denyAppIds.RemoveAll(appId => allowAppIds.Contains(appId));
+
+            if (denyAppIds.Count > 0)
+            {
+                query.Result.ForEach(p => p.Apps.RemoveAll(a => denyAppIds.Contains(a.Identity)));
+                query.Result.RemoveAll(p => p.Apps.Count == 0);
+            }
         }
 
         var menuPermissions = await _permissionRepository.GetListAsync(p => p.Enabled && (p.Type == PermissionTypes.Menu
