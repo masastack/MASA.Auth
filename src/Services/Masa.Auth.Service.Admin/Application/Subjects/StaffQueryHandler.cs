@@ -132,14 +132,19 @@ public class StaffQueryHandler
         staffSelectByIdQuery.Result = staffs.Select(s => new StaffSelectDto(s.Id, s.JobNumber, s.Name, s.DisplayName, s.Avatar, s.Email, s.PhoneNumber)).ToList();
     }
 
+    /// <summary>
+    /// 部门下的人员，范围为该部门及其全部子部门；同时属于多个部门的人员只返回一次。
+    /// </summary>
     [EventHandler]
     public async Task GetStaffsByDepartmentAsync(StaffsByDepartmentQuery query)
     {
+        var departmentIds = await GetDepartmentAndDescendantIdsAsync(query.DepartmentId);
+
         var staffs = await _authDbContext.Set<Staff>()
                                          .Include(s => s.Position)
                                          .Include(staff => staff.DepartmentStaffs)
                                          .ThenInclude(departmentStaff => departmentStaff.Department)
-                                         .Where(staff => staff.DepartmentStaffs.Any(department => department.DepartmentId == query.DepartmentId))
+                                         .Where(staff => staff.DepartmentStaffs.Any(department => departmentIds.Contains(department.DepartmentId)))
                                          .ToListAsync();
 
         query.Result = staffs.Select(staff => (StaffDto)staff).ToList().ApplyDataMasking();
@@ -170,12 +175,16 @@ public class StaffQueryHandler
         query.Result = users?.Adapt<List<UserModel>>() ?? new();
     }
 
+    /// <summary>
+    /// 部门下的人员数，口径与 <see cref="GetStaffsByDepartmentAsync"/> 一致：该部门及其全部子部门，按人员去重。
+    /// </summary>
     [EventHandler]
     public async Task GetStaffTotalByDepartmentAsync(StaffTotalByDepartmentQuery query)
     {
+        var departmentIds = await GetDepartmentAndDescendantIdsAsync(query.DepartmentId);
+
         var total = await _authDbContext.Set<Staff>()
-                                        .Include(staff => staff.DepartmentStaffs)
-                                        .CountAsync(staff => staff.DepartmentStaffs.Any(department => department.DepartmentId == query.DepartmentId));
+                                        .CountAsync(staff => staff.DepartmentStaffs.Any(department => departmentIds.Contains(department.DepartmentId)));
 
         query.Result = total;
     }
@@ -206,5 +215,40 @@ public class StaffQueryHandler
     {
         var defaultPasswordDto = await _distributedCacheClient.GetAsync<StaffDefaultPasswordDto>(CacheKey.STAFF_DEFAULT_PASSWORD);
         query.Result = defaultPasswordDto ?? new();
+    }
+
+    /// <summary>
+    /// 部门自身及其全部子部门的 Id。部门表只有 ParentId、没有物化路径，这里把（Id, ParentId）读入内存后逐层遍历：
+    /// 部门数量有限，一次查询比逐层查库的往返更少。起始部门不存在或已删除时返回空列表，调用方据此得到「没有人员」。
+    /// </summary>
+    private async Task<List<Guid>> GetDepartmentAndDescendantIdsAsync(Guid departmentId)
+    {
+        var departments = await _authDbContext.Set<Department>()
+                                              .AsNoTracking()
+                                              .Where(department => !department.IsDeleted)
+                                              .Select(department => new { department.Id, department.ParentId })
+                                              .ToListAsync();
+
+        if (departments.All(department => department.Id != departmentId))
+        {
+            return new List<Guid>();
+        }
+
+        var childrenByParent = departments.ToLookup(department => department.ParentId, department => department.Id);
+        var departmentIds = new List<Guid> { departmentId };
+        // 已访问集合同时防御数据异常（ParentId 成环）导致的死循环。
+        var visited = new HashSet<Guid> { departmentId };
+        for (var i = 0; i < departmentIds.Count; i++)
+        {
+            foreach (var childId in childrenByParent[departmentIds[i]])
+            {
+                if (visited.Add(childId))
+                {
+                    departmentIds.Add(childId);
+                }
+            }
+        }
+
+        return departmentIds;
     }
 }
