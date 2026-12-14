@@ -168,6 +168,22 @@ public class OnlineUserKickFlowTests : IDisposable
         Assert.False(await _db.Context.Set<PersistedGrant>().AnyAsync(g => g.Key == "rt-a1"));
     }
 
+    [Fact]
+    public async Task KickBrowserSession_WithAnEmptySnapshot_StillWritesTheSessionWatermark()
+    {
+        // 目标 sid 的行已不在库里（列表查询与踢人之间过期 / 被清理 / 被并发删掉）：快照为空，
+        // 但浏览器 Cookie 可能还活着——sid 水位线必须照样写，否则踢人返回成功却不生效。
+        // 删除 0 行不算失败：水位线已生效，RemovedGrants 如实报 0。
+        var redis = new RedisRecorder(_db, Sub);
+
+        var result = await redis.NewKickService().KickAsync(new KickOnlineUserModel(Sub, SessionId: "sid-gone"));
+
+        Assert.Equal(new[] { "StringSetAsync" }, redis.Calls);
+        Assert.Equal(new[] { OnlineUserConsts.KickedAtSessionKey("sid-gone") }, redis.StringSetKeys);
+        Assert.Equal(0, result.RemovedGrants);
+        Assert.Equal(SeededRowCount, CountRows());
+    }
+
     [Theory]
     [InlineData("StringSetAsync")]
     [InlineData("StreamAddAsync")]

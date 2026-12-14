@@ -7,7 +7,8 @@ namespace Masa.Auth.Service.Admin.Infrastructure.Seeding;
 /// 内置权限目录：各系统的菜单、Element、Api 写成一份声明式数据，首次播种和存量库补齐用的是同一份，由 <see cref="PermissionSeeder"/> 收敛到库里。
 /// <para>新增一个权限怎么写：</para>
 /// <list type="number">
-/// <item>在 <see cref="ElementPermissionCodes"/> 加权限码。Api 的码必须与端点按请求路径推导出的结果一致（<c>[MasaAuthorize]</c> 不写 Code 时），并像 <c>OnlineUserAuthorizationTests</c> 那样用测试固定。</item>
+/// <item>在 <see cref="ElementPermissionCodes"/> 加权限码。Api 的码必须与端点校验时用的码一致：<c>[MasaAuthorize]</c> 不写 Code 时按请求路径推导，
+/// 写了显式 Code（如多个读端点共用一个查看权限）时由授权处理器补 <c>{appId}.</c> 前缀；两种都要像 <c>OnlineUserAuthorizationTests</c> 那样用测试固定。</item>
 /// <item>在对应系统里加声明：接口用 <c>t.Api</c>，授予入口用 <c>t.Element(binds: api)</c>，页面用 <c>t.Menu(ensure: true)</c>（要让已初始化的库也拿到的新页面）。</item>
 /// <item>不用再写任何"补存量库"的代码：<c>Ensure</c> 的行缺了会在启动时补上，规则见 <see cref="PermissionTreeBuilder"/>。</item>
 /// <item>已发布的行不要改 AppId / Code：存量库按 <c>(SystemId, AppId, Code)</c> 认行，改了会被当成新行再补一份。</item>
@@ -36,10 +37,12 @@ internal static class PermissionCatalog
         var t = new PermissionTreeBuilder(MasaStackProject.Auth.Name, webId, serviceId);
 
         // 接口权限：端点上的 [MasaAuthorize]（不写 Code）按请求路径推导出 {serviceId}.{Code}，与这里的 ReplenishCode 匹配，
-        // 所以 Code 必须与路径推导结果一致（由 OnlineUserAuthorizationTests 固定）
+        // 所以这类 Code 必须与路径推导结果一致；写显式 Code 的端点（在线用户查看）由处理器补同样的 {serviceId}. 前缀后匹配。
+        // 两类都由 OnlineUserAuthorizationTests 固定
         var teamAddApi = t.Api("TeamAdd", ElementPermissionCodes.ApiTeamAdd, order: 1);
         var impersonateApi = t.Api("UserImpersonate", ElementPermissionCodes.ApiUserImpersonate, order: 2);
         var onlineUserKickApi = t.Api("OnlineUserKick", ElementPermissionCodes.ApiOnlineUserKick, order: 1);
+        var onlineUserViewApi = t.Api("OnlineUserView", ElementPermissionCodes.ApiOnlineUserView, order: 2);
 
         return t.Build(
             t.Menu("User", "user", order: 1, url: "User", icon: "mdi-account-circle", children:
@@ -75,7 +78,10 @@ internal static class PermissionCatalog
             // 普通角色经授权树拿到 Element（连带绑定的 Api），内置 admin 走全部权限缓存
             t.Menu("OnlineUser", "onlineUser", order: 10, url: "onlineUser", icon: "mdi-account-clock-outline", ensure: true, children:
             [
-                t.Element("OnlineUserKick", ElementPermissionCodes.OnlineUserKick, order: 1, binds: onlineUserKickApi),
+                // 查看与踢人分开授予：查看 Element 连带 api.online-user.view（列表与会话明细共用），
+                // 只拿到踢人 Element 的角色能调踢人接口，但读不到会话明细与登录 IP
+                t.Element("OnlineUserView", ElementPermissionCodes.OnlineUserView, order: 1, binds: onlineUserViewApi),
+                t.Element("OnlineUserKick", ElementPermissionCodes.OnlineUserKick, order: 2, binds: onlineUserKickApi),
             ]));
     }
 

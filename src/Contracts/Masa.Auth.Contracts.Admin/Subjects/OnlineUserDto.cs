@@ -56,7 +56,7 @@ public record UserSessionDto(
     /// 登录时刻的来源 IP，来自 PersistedGrant.Description 里最后一个 <c>|</c> 之后的部分；存量行（此前只写标签）和没有记录到 IP 的会话为 null。
     /// 记录的是**登录时刻**的值，refresh_token 续期不更新；会话行被删（登出、踢人、过期清理）后随之消失，不另行留存。
     /// 取到的是真实客户端地址还是网关地址，取决于网关是否追加 / 覆盖 X-Forwarded-For 以及 SSO 的可信代理配置（见 docs/sso-online-user-kick.md）。
-    /// 这是个人信息：在线用户列表与会话接口只要求登录（与其它列表接口口径一致），所以任何登录用户都能读到这个字段。
+    /// 这是个人信息：在线用户列表与会话接口都要求"查看在线用户"权限（api.online-user.view），只有被授予该权限的用户能读到。
     /// init 属性且可空：旧载荷（没有该字段）照常反序列化。
     /// </summary>
     public string? LoginIp { get; init; }

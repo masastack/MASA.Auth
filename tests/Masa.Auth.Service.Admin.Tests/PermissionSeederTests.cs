@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Domain.Permissions.Aggregates;
 using Masa.Auth.EntityFrameworkCore;
+using Masa.Auth.Service.Admin.Infrastructure.Authorization;
 using Masa.Auth.Service.Admin.Infrastructure.Extensions;
 using Masa.Auth.Service.Admin.Infrastructure.Seeding;
 using Masa.Auth.Service.Admin.Services;
@@ -175,19 +176,20 @@ public class PermissionSeederTests
         await PermissionSeeder.EnsureAsync(db.Context, catalog);
         db.Context.ChangeTracker.Clear();
 
-        // 模拟升级前的库：没有后来新增的 5 行（在线用户菜单、踢人 Element/Api、模拟登录 Element/Api）及它们的绑定；
+        // 模拟升级前的库：没有后来新增的 7 行（在线用户菜单、查看/踢人 Element/Api、模拟登录 Element/Api）及它们的绑定；
         // 管理员还改过一个菜单的名字
         await HardDeleteAsync(db.Context, AuthSystem,
             "onlineUser", ElementPermissionCodes.OnlineUserKick, ElementPermissionCodes.ApiOnlineUserKick,
+            ElementPermissionCodes.OnlineUserView, ElementPermissionCodes.ApiOnlineUserView,
             ElementPermissionCodes.UserImpersonate, ElementPermissionCodes.ApiUserImpersonate);
         await AdminRenameAsync(db.Context, AuthSystem, "role", "Renamed by the administrator");
         var before = await AllPermissionsAsync(db.Context);
-        Assert.Equal(NodeCount(catalog) - 5, before.Count);
+        Assert.Equal(NodeCount(catalog) - 7, before.Count);
 
         var result = await PermissionSeeder.EnsureAsync(db.Context, catalog);
 
-        Assert.Equal(5, result.PermissionsAdded);
-        Assert.Equal(2, result.RelationsAdded);
+        Assert.Equal(7, result.PermissionsAdded);
+        Assert.Equal(3, result.RelationsAdded);
         var after = await AllPermissionsAsync(db.Context);
         Assert.Equal(NodeCount(catalog), after.Count);
         // 已有的行原样保留（Id 不变），管理员改过的名字不会被目录还原
@@ -198,6 +200,9 @@ public class PermissionSeederTests
         Assert.Equal(AuthRow(before, "user").Id, AuthRow(after, ElementPermissionCodes.UserImpersonate).ParentId);
         Assert.True(await IsBoundAsync(db.Context,
             AuthRow(after, ElementPermissionCodes.OnlineUserKick).Id, AuthRow(after, ElementPermissionCodes.ApiOnlineUserKick).Id));
+        Assert.Equal(AuthRow(after, "onlineUser").Id, AuthRow(after, ElementPermissionCodes.OnlineUserView).ParentId);
+        Assert.True(await IsBoundAsync(db.Context,
+            AuthRow(after, ElementPermissionCodes.OnlineUserView).Id, AuthRow(after, ElementPermissionCodes.ApiOnlineUserView).Id));
         Assert.True(await IsBoundAsync(db.Context,
             AuthRow(after, ElementPermissionCodes.UserImpersonate).Id, AuthRow(after, ElementPermissionCodes.ApiUserImpersonate).Id));
     }
@@ -299,11 +304,11 @@ public class PermissionSeederTests
 
         var result = await PermissionSeeder.EnsureAsync(db.Context, OnlySystem(MasaStackProject.Auth), logger);
 
-        // 在线用户菜单 + 踢人 Element + 踢人 Api + 模拟登录 Element + 模拟登录 Api
-        Assert.Equal(5, result.PermissionsAdded);
-        Assert.Equal(2, result.RelationsAdded);
+        // 在线用户菜单 + 查看/踢人 Element + 查看/踢人 Api + 模拟登录 Element + 模拟登录 Api
+        Assert.Equal(7, result.PermissionsAdded);
+        Assert.Equal(3, result.RelationsAdded);
         var all = await AllPermissionsAsync(db.Context);
-        Assert.Equal(2 + 5, all.Count);
+        Assert.Equal(2 + 7, all.Count);
 
         var menu = AuthRow(all, "onlineUser");
         Assert.Equal(PermissionTypes.Menu, menu.Type);
@@ -314,6 +319,13 @@ public class PermissionSeederTests
         Assert.Equal(PermissionTypes.Api, kickApi.Type);
         Assert.Equal(ServiceIdOf(MasaStackProject.Auth), kickApi.AppId);
         Assert.True(await IsBoundAsync(db.Context, kickElement.Id, kickApi.Id));
+        var viewElement = AuthRow(all, ElementPermissionCodes.OnlineUserView);
+        Assert.Equal(PermissionTypes.Element, viewElement.Type);
+        Assert.Equal(menu.Id, viewElement.ParentId);
+        var viewApi = AuthRow(all, ElementPermissionCodes.ApiOnlineUserView);
+        Assert.Equal(PermissionTypes.Api, viewApi.Type);
+        Assert.Equal(ServiceIdOf(MasaStackProject.Auth), viewApi.AppId);
+        Assert.True(await IsBoundAsync(db.Context, viewElement.Id, viewApi.Id));
 
         var impersonateElement = AuthRow(all, ElementPermissionCodes.UserImpersonate);
         Assert.Equal(PermissionTypes.Element, impersonateElement.Type);
@@ -358,6 +370,18 @@ public class PermissionSeederTests
             .Select(r => r.AffiliationPermissionId).ToList()
             .Select(id => all.Single(p => p.Id == id).ReplenishCode).ToList();
         Assert.True(boundApiCodes.WildCardContains(requestCode));
+
+        // 查看权限同理，且与踢人分开：admin 全量码里有，查看 Element 绑到查看 Api，踢人 Element 的绑定里没有它
+        var viewRequestCode = MasaAuthorizeCode.Resolve(
+            ElementPermissionCodes.ApiOnlineUserView, serviceId, $"/{OnlineUserService.BaseRoute}");
+        Assert.True(adminCodes.WildCardContains(viewRequestCode));
+        var viewElement = AuthRow(all, ElementPermissionCodes.OnlineUserView);
+        var viewBoundApiCodes = db.Context.Set<PermissionRelation>().AsNoTracking()
+            .Where(r => r.LeadingPermissionId == viewElement.Id)
+            .Select(r => r.AffiliationPermissionId).ToList()
+            .Select(id => all.Single(p => p.Id == id).ReplenishCode).ToList();
+        Assert.True(viewBoundApiCodes.WildCardContains(viewRequestCode));
+        Assert.False(boundApiCodes.WildCardContains(viewRequestCode));
     }
 
     // ---------- 系统之间互不影响 ----------

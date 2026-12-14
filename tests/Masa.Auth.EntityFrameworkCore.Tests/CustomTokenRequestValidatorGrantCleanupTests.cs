@@ -180,6 +180,30 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
         return validationContext.Result.CustomResponse;
     }
 
+    sealed class ThrowingReader : Masa.Auth.Web.Sso.Infrastructure.OnlineUser.IKickWatermarkReader
+    {
+        public Task<long?> GetKickedAtMsAsync(string? sid, string? sub) => throw new InvalidOperationException("redis down");
+
+        public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => throw new InvalidOperationException("redis down");
+    }
+
+    [Fact]
+    public async Task Refresh_WatermarkStoreFailure_IsFailOpenAndDoesNotErrorTheGrant()
+    {
+        // 水位线读失败（Redis 宕机 / 超时）不能让全体续期变成 500 / invalid_grant：按未被踢处理，
+        // 已被删掉的 refresh 行仍会由 IS4 自身判 invalid_grant 兜底
+        var validator = new CustomTokenRequestValidator(
+            _context, NullLogger<CustomTokenRequestValidator>.Instance, new ThrowingReader());
+        var validationContext = new CustomTokenRequestValidationContext
+        {
+            Result = new TokenRequestValidationResult(RefreshRequest("subject", "mobile", "sid-1", authTime: 100))
+        };
+
+        await validator.ValidateAsync(validationContext);
+
+        Assert.False(validationContext.Result.IsError);
+    }
+
     [Fact]
     public async Task RotationAlreadyValidatedBeforeKick_LateReplacementCannotRefresh_AndFreshLoginCan()
     {

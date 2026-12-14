@@ -66,7 +66,8 @@ public class UserProfileService : IProfileService
     /// MixedBearerAuthentication 里接入同一判据（Contracts 的 KickWatermark）实现"下一次调用即 401"。
     ///
     /// Redis 异常时 fail-open 并记 Warning：踢人本就是"尽快下线"的尽力语义，不能因为水位线读取失败让
-    /// userinfo / 模拟登录整体不可用（Cookie 侧 Redis 同样是硬依赖，真宕机时 SSO 本身已不可用）。
+    /// userinfo / 模拟登录整体不可用。SSO 的其它检查点（授权码 / refresh 兑换、authorize、门户 Cookie）同一口径，
+    /// 读取都带 300 毫秒上限（SsoKickWatermark.ReadTimeout）；Cookie 侧的 fail-closed 只保留给"读得到水位线但票据缺 IssuedUtc"。
     /// </summary>
     public async Task IsActiveAsync(IsActiveContext context)
     {

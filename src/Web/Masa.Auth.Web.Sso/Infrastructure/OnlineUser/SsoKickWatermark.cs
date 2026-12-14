@@ -22,6 +22,12 @@ namespace Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 public static class SsoKickWatermark
 {
     /// <summary>
+    /// 水位线读取的耗时上限（与 Admin 侧 <c>KickWatermarkValidator</c> 同值）：这是每个已认证请求都会走的热路径，
+    /// StackExchange.Redis 的默认异步超时是数秒级，Redis 卡顿时不能把每个请求都拖住。超限按读取失败处理（fail-open）。
+    /// </summary>
+    internal static readonly TimeSpan ReadTimeout = TimeSpan.FromMilliseconds(300);
+
+    /// <summary>
     /// IS4 把浏览器会话 id 存在 Cookie 票据的 AuthenticationProperties.Items["session_id"]
     /// （DefaultUserSession.CreateSessionIdAsync），并不会往 principal 上加 "sid" claim；
     /// 这里读 claim 永远是 null，sid 级水位线就等于没生效。
@@ -46,11 +52,27 @@ public static class SsoKickWatermark
         // 没有水位线时不受影响
         var issuedUtc = context.Properties?.IssuedUtc ?? DateTimeOffset.MinValue;
 
-        var db = context.HttpContext.RequestServices
-            .GetRequiredService<IConnectionMultiplexer>()
-            .GetDatabase();
+        bool kicked;
+        try
+        {
+            var db = context.HttpContext.RequestServices
+                .GetRequiredService<IConnectionMultiplexer>()
+                .GetDatabase();
 
-        if (!await IsKickedAsync(db, sid, sub, issuedUtc))
+            kicked = await IsKickedAsync(db, sid, sub, issuedUtc);
+        }
+        catch (Exception ex)
+        {
+            // 读不到水位线（Redis 异常 / 超过 ReadTimeout）时 fail-open：不拒绝、不登出。
+            // 与令牌侧同一口径——踢人是"尽快下线"的尽力语义，不能因为 Redis 抖动把全体门户用户打成 500 / 集体掉线；
+            // 已被 Admin 删除的 refresh 行仍是兜底。fail-closed 只保留给"读得到水位线、但票据缺 IssuedUtc"（见上）。
+            context.HttpContext.RequestServices.GetService<ILoggerFactory>()
+                ?.CreateLogger(typeof(SsoKickWatermark))
+                .LogWarning(ex, "Failed to read kick watermark for subject {SubjectId}; treating the cookie as active", sub);
+            return;
+        }
+
+        if (!kicked)
             return;
 
         context.RejectPrincipal();
@@ -79,7 +101,7 @@ public static class SsoKickWatermark
         if (keys.Length == 0)
             return null;
 
-        var values = await Task.WhenAll(keys.Select(key => db.StringGetAsync(key)));
+        var values = await Task.WhenAll(keys.Select(key => db.StringGetAsync(key))).WaitAsync(ReadTimeout);
         return KickWatermark.Latest(values.Select(value => (string?)value));
     }
 }
@@ -101,8 +123,9 @@ public class RedisKickWatermarkReader : IKickWatermarkReader
 
     public RedisKickWatermarkReader(IConnectionMultiplexer mux) => _mux = mux;
 
-    public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId)
-        => _mux.GetDatabase().KeyExistsAsync(OnlineUserConsts.RevokedClientSessionKey(sub, sid, clientId));
+    public async Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId)
+        => await _mux.GetDatabase().KeyExistsAsync(OnlineUserConsts.RevokedClientSessionKey(sub, sid, clientId))
+            .WaitAsync(SsoKickWatermark.ReadTimeout);
 
     public Task<long?> GetKickedAtMsAsync(string? sid, string? sub)
         => SsoKickWatermark.GetKickedAtMsAsync(_mux.GetDatabase(), sid, sub);

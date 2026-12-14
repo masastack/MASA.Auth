@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Text.RegularExpressions;
 using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Service.Admin.Infrastructure.Attributes;
+using Masa.Auth.Service.Admin.Infrastructure.Authorization;
 using Masa.Auth.Service.Admin.Infrastructure.Extensions;
 using Masa.Auth.Service.Admin.Infrastructure.Seeding;
 using Masa.Auth.Service.Admin.Services;
@@ -43,14 +44,54 @@ public class OnlineUserAuthorizationTests
     [Theory]
     [InlineData(nameof(OnlineUserService.GetListAsync))]
     [InlineData(nameof(OnlineUserService.GetSessionsAsync))]
-    public void QueryEndpoints_RequireLoginOnly(string methodName)
+    public void QueryEndpoints_RequireTheViewPermission_ViaExplicitMasaAuthorizeCode(string methodName)
     {
         // Masa 的 RouteHandlerBuilder 在 DisableAutoMapRoute 下不会应用到显式 MapGet，
-        // 所以必须靠方法上的特性才有登录校验；查询接口只要求登录，不要求权限码
+        // 所以必须靠方法上的特性才有登录 + 权限校验。会话明细含设备与登录 IP（个人信息），只登录不够：
+        // 两个读端点共用显式 Code api.online-user.view（授权处理器补 {appId}. 前缀后与种子行匹配）
         var method = Endpoint(methodName);
-        var attribute = Assert.Single(method.GetCustomAttributes<AuthorizeAttribute>());
-        Assert.IsNotType<MasaAuthorizeAttribute>(attribute);
+        var attribute = Assert.Single(method.GetCustomAttributes<MasaAuthorizeAttribute>());
+        Assert.Equal(ElementPermissionCodes.ApiOnlineUserView, attribute.Code);
+        Assert.True(string.IsNullOrEmpty(attribute.Roles));
         Assert.Empty(method.GetCustomAttributes<AllowAnonymousAttribute>());
+    }
+
+    [Theory]
+    // 显式 Code：补 {appId}. 前缀（此前原样比较永远匹配不上）
+    [InlineData("api.online-user.view", "auth-service-id", "/api/online-user", "auth-service-id.api.online-user.view")]
+    // 已经带了前缀：不重复补
+    [InlineData("auth-service-id.api.online-user.view", "auth-service-id", "/api/online-user", "auth-service-id.api.online-user.view")]
+    // 没写 Code（踢人端点）：按请求路径推导
+    [InlineData("", "auth-service-id", "/api/online-user/kick", "auth-service-id.api.online-user.kick")]
+    [InlineData(null, "auth-service-id", "/api/online-user/kick", "auth-service-id.api.online-user.kick")]
+    public void RequestCode_Resolution_PrefixesExplicitCodes_AndDerivesFromThePathOtherwise(
+        string? explicitCode, string appId, string path, string expected)
+        => Assert.Equal(expected, MasaAuthorizeCode.Resolve(explicitCode, appId, path));
+
+    [Fact]
+    public void ViewPermissionCode_IsGrantedByTheSeededViewApi_ButNotByTheKickApi_AndViceVersa()
+    {
+        const string serviceId = "auth-service-id";
+        // 处理器实际校验的查看请求码 = {appId}. + 端点显式 Code
+        var viewRequestCode = MasaAuthorizeCode.Resolve(
+            ElementPermissionCodes.ApiOnlineUserView, serviceId, $"/{OnlineUserService.BaseRoute}");
+        var kickRequestCode = MasaAuthorizeCode.Resolve(
+            null, serviceId, $"/{OnlineUserService.BaseRoute}/{OnlineUserService.KickRoute}");
+
+        var auth = PermissionCatalog.Build(project => $"{project.Name}-web-id", _ => serviceId)
+            .Single(system => system.SystemId == MasaStackProject.Auth.Name);
+        string SeededCode(string code) => auth.Walk().Select(node => node.Spec)
+            .Single(spec => spec.Type == PermissionTypes.Api && spec.Code == code)
+            .ToPermission(MasaStackProject.Auth.Name).ReplenishCode;
+
+        var viewAllowCodes = new[] { SeededCode(ElementPermissionCodes.ApiOnlineUserView) };
+        var kickAllowCodes = new[] { SeededCode(ElementPermissionCodes.ApiOnlineUserKick) };
+
+        // 查看与踢人分开授予：只有查看权限调不了踢人，只有踢人权限读不到列表 / 会话明细
+        Assert.True(viewAllowCodes.WildCardContains(viewRequestCode));
+        Assert.False(viewAllowCodes.WildCardContains(kickRequestCode));
+        Assert.True(kickAllowCodes.WildCardContains(kickRequestCode));
+        Assert.False(kickAllowCodes.WildCardContains(viewRequestCode));
     }
 
     [Fact]

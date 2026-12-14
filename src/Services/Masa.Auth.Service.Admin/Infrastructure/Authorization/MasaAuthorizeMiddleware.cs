@@ -57,14 +57,9 @@ public class MasaAuthorizeMiddleware : IMiddleware, IScopedDependency
                 }
             }
             var _masaStackConfig = _multiEnvironmentMasaStackConfig.SetEnvironment(_multiEnvironmentUserContext.Environment ?? "");
-            var code = masaAuthorizeAttribute?.Code;
-            if (string.IsNullOrWhiteSpace(code))
-            {
-                //dafault code rule
-                code = Regex.Replace(context.Request.Path, @"\\", ".");
-                code = Regex.Replace(code, "/", ".").Trim('.');
-                code = $"{_masaStackConfig.GetServiceId(MasaStackProject.Auth)}.{code}";
-            }
+            // 与 CodeAuthorizationMiddlewareResultHandler 同一条规则（含显式 Code 补 {appId}. 前缀），不要各写一份
+            var code = MasaAuthorizeCode.Resolve(masaAuthorizeAttribute?.Code,
+                _masaStackConfig.GetServiceId(MasaStackProject.Auth), context.Request.Path);
             if (!(await _masaAuthorizeDataProvider.GetAllowCodesAsync(_masaStackConfig.GetServiceId(MasaStackProject.Auth))).WildCardContains(code))
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;

@@ -12,6 +12,8 @@
 
 `POST api/online-user/kick`，入参 `{ SubjectId, SessionId?, ClientId?, AllSessions }`，需要 `api.online-user.kick` 权限
 （随"在线用户"页"踢下线"按钮的 `onlineUser.kick` 授予；存量库启动时会幂等补齐这些权限行）。
+读接口（`GET api/online-user`、`GET api/online-user/{subjectId}/sessions`）另需 `api.online-user.view` 权限
+（随页面"查看"的 `onlineUser.view` 授予）：查看与踢人分开，只查看不能踢人。
 
 | 粒度 | 入参 | 删除 | 写入 | 不受影响 |
 | --- | --- | --- | --- | --- |
@@ -273,8 +275,9 @@ curl -i -X OPTIONS "https://<sso>/session/status" \
   默认信任私网段意味着：只要网关在私网，而且透传了客户端伪造的头，登录 IP 就可以被伪造——**生产环境请把可信代理收窄成网关的真实地址**。
 - **Diagnostics 页面**：它的"仅本机访问"判断读的也是 `RemoteIpAddress`，启用后按真实来源地址判断；网关正确追加或覆盖该头时只会更严，
   网关透传伪造头时同样可被绕过（该页面需要登录，只展示当前用户自己的登录信息）。
-- **可见范围**：在线用户列表与会话接口按本项目惯例只要求**登录**，没有单独的"查看在线用户"权限（已确认不新增）。所以 `LoginIp`
-  和现有的设备、客户端明细一样，**任何登录用户都能读到**。IP 属于个人信息，这一点需要知会数据合规。
+- **可见范围**：在线用户列表与会话接口都要求"查看在线用户"权限 `api.online-user.view`（随"在线用户"页"查看"按钮的
+  `onlineUser.view` 授予，与踢人的 `onlineUser.kick` 分开；存量库启动时同样幂等补齐）。`LoginIp` 和设备、客户端明细
+  只有被授予该权限的用户能读到；IP 属于个人信息，授予范围仍需知会数据合规。
 - **前端**：本仓库没有在线用户页面，只提供接口字段。展示在 MASA Stack 管理后台前端（`masa.stack.mfe` 仓库 `src/MASA.Auth` 的
   `OnlineUserSessionsDialog`）：浏览器会话的分组头和 App 行各显示一次，没有记录 IP 的会话不显示这一项。
   那边的 `UserSessionDto` 是手工副本，`LoginIp` 这类字段要和本仓库保持同步。
@@ -285,8 +288,9 @@ curl -i -X OPTIONS "https://<sso>/session/status" \
   代价是对时钟和 TTL 有要求（5.3）。
 - **`auth_time` 只到秒**：水位线折算成秒（向下取整）后比较，踢人**同一秒内**重新登录按"未被踢"处理——宁可放过这个极小的窗口，也不误伤刚重登的用户。
   门户 Cookie 用毫秒精度的 `IssuedUtc`，没有这个窗口；`app:` 会话与单客户端撤销不看时间，也没有。
-- **令牌侧 fail-open，Cookie 侧 fail-closed**：令牌缺 `auth_time` 或读 Redis 失败时放行（误拒的代价是业务中断，已删的 refresh 行与被拒的 Cookie 仍是兜底）；
-  Cookie 无法判定签发时刻时只要存在水位线就拒绝（代价只是重登一次）。
+- **读 Redis 失败一律 fail-open，Cookie 侧 fail-closed 只剩一种情况**：令牌缺 `auth_time`、或任一检查点（令牌校验、授权码 / refresh 兑换、
+  authorize 的单客户端撤销、门户 Cookie）读 Redis 失败或超过 300 毫秒时放行（误拒的代价是业务中断，已删的 refresh 行仍是兜底）；
+  Cookie 在**读得到水位线**但无法判定签发时刻时只要存在水位线就拒绝（代价只是重登一次）。
 - **活跃时间只是近似**：最近续期 = 已消费旧行的最大消费时刻，误差上界约等于访问令牌寿命；`RefreshTokenUsage=ReUse` 的客户端不轮换，
   纯门户用户没有 `offline_access`，两者都只有登录时刻。
 - **其它服务的收敛时间 = 访问令牌寿命**（第 6 节；未接入的服务）。

@@ -18,9 +18,9 @@ namespace Masa.Auth.Service.Admin.Services;
 /// </summary>
 public class OnlineUserService : ServiceBase
 {
-    /// <summary>服务基路径。踢人权限码由请求路径推导（见 <see cref="KickUserAsync"/>），
-    /// 故 <c>[MasaAuthorize]</c> 不能显式写 Code（不会补 <c>{appId}.</c> 前缀，永远匹配不上），
-    /// 改路径也必须同步改种子权限码，<c>OnlineUserAuthorizationTests</c> 守着这些约束</summary>
+    /// <summary>服务基路径。踢人权限码由请求路径推导（见 <see cref="KickUserAsync"/>，<c>[MasaAuthorize]</c> 不写 Code）；
+    /// 查看权限是显式 Code（列表与会话明细共用 <see cref="ElementPermissionCodes.ApiOnlineUserView"/>，授权处理器会补
+    /// <c>{appId}.</c> 前缀后与种子行匹配）。改路径、改 Code 都必须同步改种子权限码，<c>OnlineUserAuthorizationTests</c> 守着这些约束</summary>
     internal const string BaseRoute = "api/online-user";
 
     internal const string KickRoute = "kick";
@@ -29,10 +29,10 @@ public class OnlineUserService : ServiceBase
     {
         // 鉴权一律用处理方法上的特性，不要依赖 RouteHandlerBuilder：Masa 只在 AutoMapRoute 里读取它，
         // 而 Program.cs 开了 DisableAutoMapRoute，显式的 MapGet/MapPost 完全不会应用它（实测 endpoint 元数据里没有授权信息）。
-        //   [Authorize]       = 仅需登录（列表 / 会话查询，与其他列表接口的口径一致）。
-        //                       所以会话明细里的设备、客户端和登录 IP（UserSessionDto.LoginIp，个人信息）任何登录用户都能读到；
-        //                       已确认不新增"查看在线用户"权限，这一点写在 docs/sso-online-user-kick.md
-        //   [MasaAuthorize]   = 登录 + 权限码（踢人，与 TeamService.CreateAsync 同一套机制）
+        //   [MasaAuthorize]   = 登录 + 权限码（与 TeamService.CreateAsync 同一套机制）：
+        //                       列表 / 会话明细 = 查看权限 api.online-user.view（显式 Code，两个读端点共用；
+        //                       会话明细含设备、客户端与登录 IP（UserSessionDto.LoginIp，个人信息），只登录不能读）；
+        //                       踢人 = 路径推导出的 api.online-user.kick。查看与踢人分开授予，只查看不能踢人。
         MapGet(GetListAsync);
         MapGet(GetSessionsAsync, "{subjectId}/sessions");
         MapPost(KickUserAsync, KickRoute);
@@ -40,7 +40,7 @@ public class OnlineUserService : ServiceBase
 
     #region List
 
-    [Authorize]
+    [MasaAuthorize(ElementPermissionCodes.ApiOnlineUserView)]
     public async Task<IResult> GetListAsync(
         [FromServices] IEventBus eventBus,
         [FromServices] AuthDbContext dbContext,
@@ -67,7 +67,7 @@ public class OnlineUserService : ServiceBase
         return Results.Ok(new PaginationDto<OnlineUserDto>(total, items));
     }
 
-    [Authorize]
+    [MasaAuthorize(ElementPermissionCodes.ApiOnlineUserView)]
     public async Task<IResult> GetSessionsAsync(
         [FromServices] IEventBus eventBus,
         [FromServices] AuthDbContext dbContext,
@@ -354,23 +354,22 @@ public class OnlineUserService : ServiceBase
     /// <summary>
     /// 需要写 sid 水位线（拒绝该浏览器的门户 Cookie）的会话 id。
     /// - 踢全部：sub 水位线已覆盖该用户全部 Cookie，不需要 sid；
-    /// - 踢整个浏览器会话：被删行涉及的 sid；
-    /// - 踢单个 App 登录 / sid+client：不拒绝门户 Cookie（粒度只到客户端），除非被删的正是门户行。
+    /// - 踢整个浏览器会话 / 单个 App 登录（有 SessionId、没有 ClientId）：直接写目标 sid，不依赖快照——
+    ///   行可能已在列表查询与踢人之间过期、被清理或被并发删除，此时快照为空，但 Cookie 仍在，
+    ///   只按被删行推导会让这次踢人"成功了却没生效"（App 登录此前已有这条兜底，浏览器会话同样需要）；
+    /// - 踢 sid+client：不拒绝门户 Cookie（粒度只到客户端），除非被删的正是门户行。
     /// </summary>
     internal static List<string> GetWatermarkSessionIds(KickOnlineUserModel model, IEnumerable<PersistedGrant> deleted)
     {
         if (IsKickAll(model))
             return new List<string>();
 
-        if (OnlineUserConsts.IsAppSession(model.SessionId) && string.IsNullOrEmpty(model.ClientId))
-            return new List<string> { model.SessionId! }; // retries / an in-flight rotation can have an empty snapshot
-
-        var wholeBrowser = !string.IsNullOrEmpty(model.SessionId)
-            && string.IsNullOrEmpty(model.ClientId);
+        if (!string.IsNullOrEmpty(model.SessionId) && string.IsNullOrEmpty(model.ClientId))
+            return new List<string> { model.SessionId };
 
         return deleted
             .Where(g => !string.IsNullOrEmpty(g.SessionId)
-                && (wholeBrowser || g.Type == OnlineUserConsts.PortalSessionType))
+                && g.Type == OnlineUserConsts.PortalSessionType)
             .Select(g => g.SessionId!)
             .Distinct()
             .ToList();

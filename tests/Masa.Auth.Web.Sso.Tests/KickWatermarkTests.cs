@@ -11,8 +11,12 @@ using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 using Masa.Auth.Web.Sso.Infrastructure.Services;
 using Masa.BuildingBlocks.Caching;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using StackExchange.Redis;
 using System.Reflection;
 using System.Security.Claims;
 using Xunit;
@@ -247,6 +251,65 @@ public class KickWatermarkTests
         await service.IsActiveAsync(context);
 
         Assert.True(context.IsActive);
+    }
+
+    [Fact]
+    public async Task Authorize_client_revocation_store_failure_is_fail_open()
+    {
+        // authorize 的单客户端撤销读 Redis 失败时不能把授权流程打成 500：按未撤销处理（结果与"该客户端没被踢"一致）
+        var reader = new ThrowingReader();
+        var generator = new ClientSessionInteraction(null!, NullLogger<AuthorizeInteractionResponseGenerator>.Instance,
+            new NoConsent(), NewService(reader), reader);
+        var request = new ValidatedAuthorizeRequest
+        {
+            Client = new Client { ClientId = "a" }, SessionId = "browser",
+            Subject = new IdentityServerUser("user-1") { IdentityProvider = "local" }.CreatePrincipal(),
+            PromptModes = new List<string> { "none" },
+            ValidatedResources = new ResourceValidationResult(new Resources())
+        };
+
+        var result = await generator.ProcessInteractionAsync(request);
+
+        Assert.Null(result.Error);
+        Assert.False(result.IsLogin);
+    }
+
+    [Fact]
+    public async Task Cookie_watermark_store_failure_is_fail_open_and_keeps_the_principal()
+    {
+        // 门户 Cookie 校验读不到水位线（Redis 宕机）时不拒绝、不抛：否则全体门户用户会在每个请求上 500 / 被集体登出
+        var mux = DispatchProxy.Create<IConnectionMultiplexer, ThrowingMuxProxy>();
+        var services = new ServiceCollection().AddSingleton(mux).BuildServiceProvider();
+        var principal = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", "user-1") }, "test"));
+        var properties = new AuthenticationProperties
+        {
+            IssuedUtc = DateTimeOffset.UtcNow.AddHours(-1),
+            Items = { ["session_id"] = "sid-1" }
+        };
+        var ticket = new AuthenticationTicket(principal, properties, IdentityServerConstants.DefaultCookieAuthenticationScheme);
+        var context = new CookieValidatePrincipalContext(
+            new DefaultHttpContext { RequestServices = services },
+            new AuthenticationScheme(IdentityServerConstants.DefaultCookieAuthenticationScheme, null, typeof(CookieAuthenticationHandler)),
+            new CookieAuthenticationOptions(),
+            ticket);
+
+        await SsoKickWatermark.RejectKickedSessionAsync(context);
+
+        Assert.Same(principal, context.Principal);
+    }
+
+    /// <summary>Redis 客户端一调用就失败（模拟 Redis 宕机 / 超时）。</summary>
+    class ThrowingMuxProxy : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+            => throw new InvalidOperationException("redis down");
+    }
+
+    sealed class ThrowingReader : IKickWatermarkReader
+    {
+        public Task<long?> GetKickedAtMsAsync(string? sid, string? sub) => throw new InvalidOperationException("redis down");
+
+        public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => throw new InvalidOperationException("redis down");
     }
 
     // ---------------------------------------------------------------- ClientUserSession：被拒 Cookie 不能抛异常
