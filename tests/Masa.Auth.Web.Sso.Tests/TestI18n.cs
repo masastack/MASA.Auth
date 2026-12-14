@@ -12,7 +12,11 @@ namespace Masa.Auth.Web.Sso.Tests;
 /// <summary>
 /// 静态类 <c>I18n</c> 首次访问时从 <c>MasaApp</c> 取 <see cref="II18n"/> 并永久缓存；测试进程没有 Host，
 /// 不先放入桩，之后每次访问都会失败，还会被校验器的 catch 吞成 <c>invalid_grant</c>。
-/// 只由用到 <c>I18n.T</c> 的测试调用 <see cref="EnsureInitialized"/>，不在程序集加载时全局生效。
+/// 用到 <c>I18n.T</c> 的测试调用 <see cref="EnsureInitialized"/>；此外程序集加载时（<see cref="Initialize"/>）也会初始化一次——
+/// 测试类并行执行而 <c>MasaApp</c> 是进程级静态：别的类的宿主（<c>AddMasaIdentity</c> / <c>AddAuthClient</c> 里的
+/// <c>MasaApp.TrySetServiceCollection</c>、Masa 的 JSON 选项读取触发的根 ServiceProvider 重建）随时可能把根 ServiceProvider 换掉，
+/// 若恰好换在 <c>I18n</c> 静态构造读取它的瞬间，<c>I18n</c> 会永久初始化失败（静态构造失败不可重试），整个类的用例全挂。
+/// 加载阶段还没有任何测试在跑，在这里一次性初始化就没有竞争。
 /// </summary>
 internal static class TestI18n
 {
@@ -22,8 +26,24 @@ internal static class TestI18n
         services.AddSingleton(DispatchProxy.Create<II18n, KeyEchoI18nProxy>());
         services.AddSingleton<ILanguageProvider, EmptyLanguageProvider>();
 
-        MasaApp.Build(services.BuildServiceProvider());
+        // 占住 MasaApp 的服务集合再 Build()：之后别处的 TrySetServiceCollection 是空操作，根 ServiceProvider 即便被重建也是从这个集合建的
+        MasaApp.SetServiceCollection(services);
+        MasaApp.Build();
         RuntimeHelpers.RunClassConstructor(typeof(Masa.BuildingBlocks.Globalization.I18n.I18n).TypeHandle);
+    }
+
+    /// <summary>程序集加载时执行。失败不能让整个测试程序集加载失败：吞掉异常，需要 I18n 的测试经 <see cref="EnsureInitialized"/> 会重新抛出同一个失败。</summary>
+    [ModuleInitializer]
+    internal static void Initialize()
+    {
+        try
+        {
+            EnsureInitialized();
+        }
+        catch
+        {
+            // 见上
+        }
     }
 
     internal static void EnsureInitialized() => RuntimeHelpers.RunClassConstructor(typeof(TestI18n).TypeHandle);

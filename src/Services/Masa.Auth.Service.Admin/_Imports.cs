@@ -4,7 +4,6 @@
 global using FluentValidation;
 global using FluentValidation.Resources;
 global using FluentValidation.Validators;
-global using IdentityModel.Client;
 global using Magicodes.ExporterAndImporter.Core.Extension;
 global using Magicodes.ExporterAndImporter.Csv;
 global using Mapster;
@@ -87,6 +86,7 @@ global using Masa.Auth.Service.Admin.Infrastructure.Message;
 global using Masa.Auth.Service.Admin.Infrastructure.Middleware;
 global using Masa.Auth.Service.Admin.Infrastructure.Models;
 global using Masa.Auth.Service.Admin.Infrastructure.Password;
+global using Masa.Auth.Service.Admin.Infrastructure.Seeding;
 global using Masa.Auth.Service.Admin.Infrastructure.Sms;
 global using Masa.Auth.Service.Admin.Infrastructure.Utils;
 global using Masa.BuildingBlocks.Authentication.Identity;

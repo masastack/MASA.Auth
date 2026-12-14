@@ -8,17 +8,20 @@ public class LdapDomainService : DomainService
     private readonly UserDomainService _userDomainService;
     private readonly IThirdPartyUserRepository _thirdPartyUserRepository;
     private readonly ILogger<LdapDomainService> _logger;
+    private readonly UserKickDomainService _userKickDomainService;
 
     public LdapDomainService(
         AuthDbContext authDbContext,
         UserDomainService userDomainService,
         IThirdPartyUserRepository thirdPartyUserRepository,
-        ILogger<LdapDomainService> logger)
+        ILogger<LdapDomainService> logger,
+        UserKickDomainService userKickDomainService)
     {
         _authDbContext = authDbContext;
         _userDomainService = userDomainService;
         _thirdPartyUserRepository = thirdPartyUserRepository;
         _logger = logger;
+        _userKickDomainService = userKickDomainService;
     }
 
     public async Task SyncLdapUserAsync(IList<LdapUser> ldapUsers)
@@ -88,6 +91,8 @@ public class LdapDomainService : DomainService
         //Only matched users are updated - previously every stored third-party user was rewritten
         //even when the batch contained no ldap user for it.
         var updatedUsers = new List<User>();
+        //本批次里 Enabled 由 true 变 false 的用户：落库之后要踢掉他们的全部会话
+        var disabledUserIds = new List<Guid>();
         foreach (var tpu in thirdPartyUsers)
         {
             if (!ldapUsersByIdentity.TryGetValue(tpu.ThridPartyIdentity, out var ldapUser))
@@ -114,7 +119,12 @@ public class LdapDomainService : DomainService
                 var ldapUserEnabled = !ldapUser.IsAccountDisabled;
                 if (tpu.User.Enabled != ldapUserEnabled || (tpu.User.Staff != null && tpu.User.Staff.Enabled != ldapUserEnabled))
                 {
+                    var wasEnabled = tpu.User.Enabled;
                     tpu.User.SyncExternalIdpEnabled(ldapUserEnabled);
+                    if (wasEnabled && !tpu.User.Enabled)
+                    {
+                        disabledUserIds.Add(tpu.User.Id);
+                    }
                 }
             }
             catch (Exception ex)
@@ -123,6 +133,15 @@ public class LdapDomainService : DomainService
             }
         }
         await _userDomainService.UpdateRangeAsync(updatedUsers);
+
+        //AD 里停用的账号在落库之后踢掉全部会话。UpdateRangeAsync 会把被 Filter 判定撞唯一索引的用户
+        //从 updatedUsers 里移除，这些不踢；逐条兜底时保存失败的用户仍在列表里，会被多踢一次（账号仍是启用状态，重新登录即可），
+        //下一轮同步会再试停用。
+        var persistedUserIds = updatedUsers.Select(user => user.Id).ToHashSet();
+        foreach (var userId in disabledUserIds.Where(persistedUserIds.Contains))
+        {
+            await _userKickDomainService.KickAllBestEffortAsync(userId);
+        }
     }
 
     /// <summary>

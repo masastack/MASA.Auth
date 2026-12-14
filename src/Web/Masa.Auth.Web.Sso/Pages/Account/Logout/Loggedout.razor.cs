@@ -39,9 +39,16 @@ public partial class Loggedout
                 StateHasChanged();
             }
 
-            if (_viewModel.AutomaticRedirectAfterSignOut)
+            if (_viewModel.AutomaticRedirectAfterSignOut && !string.IsNullOrEmpty(_viewModel.PostLogoutRedirectUri))
             {
-                await jsRuntime.InvokeAsync<IJSObjectReference>("import", "~/js/signout-redirect.js");
+                // 联合登出的 iframe（若有）需要时间加载，先留出一小段时间再跳转。
+                if (!string.IsNullOrEmpty(_viewModel.SignOutIframeUrl))
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2));
+                }
+
+                Navigation.NavigateTo(_viewModel.PostLogoutRedirectUri, forceLoad: true);
+                return;
             }
         }
         await base.OnAfterRenderAsync(firstRender);

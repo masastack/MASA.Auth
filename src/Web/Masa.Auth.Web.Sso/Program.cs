@@ -2,7 +2,10 @@
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
 using MASA.Lingua.SDK.AspNetCore;
+using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Web.Sso.Infrastructure;
+using Masa.Auth.Web.Sso.Infrastructure.BackgroundJobs;
+using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 using Masa.Contrib.Configuration.ConfigurationApi.Dcc;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -123,6 +126,8 @@ builder.Services.Configure<HttpClientFactoryOptions>(Masa.Contrib.StackSdks.Auth
 builder.Services.AddMcClient(masaStackConfig.GetMcServiceDomain());
 builder.Services.AddPmClient(masaStackConfig.GetPmServiceDomain());
 builder.Services.AddTransient<IConsentMessageStore, ConsentResponseStore>();
+// 门户 Cookie 寿命、"记住我"时长、门户会话行 Expiration、登出时 sid 水位线 TTL 都是同一个常量：
+// OnlineUserConsts.SsoCookieMaxLifetime（Admin 算踢人水位线 TTL 的下限也取它，两个进程共用一份代码，不需要配成一致）。
 builder.Services.AddScoped<IEventSink, IdentityServerEventSink>();
 builder.Services.AddSameSiteCookiePolicy();
 builder.Services.AddMultilevelCache(distributedCacheOptions =>
@@ -160,6 +165,7 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
     .AddResourceOwnerValidator<ResourceOwnerPasswordValidator>()
     .AddProfileService<UserProfileService>()
     .AddCustomTokenRequestValidator<CustomTokenRequestValidator>()
+    .AddAuthorizeInteractionResponseGenerator<Masa.Auth.Web.Sso.Infrastructure.OnlineUser.ClientSessionInteraction>()
     .AddExtensionGrantValidator<PhoneCodeGrantValidator>()
     .AddExtensionGrantValidator<EmailCodeGrantValidator>()
     .AddExtensionGrantValidator<LocalPhoneNumberGrantValidator>()
@@ -172,10 +178,14 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
     // RFC 7523 JWT Bearer 域身份断言
     .AddExtensionGrantValidator<JwtBearerAssertionGrantValidator>()
     // RFC 8693 token exchange 模拟登录
-    .AddExtensionGrantValidator<TokenExchangeGrantValidator>();
+    .AddExtensionGrantValidator<TokenExchangeGrantValidator>()
+    //踢人通知在后台服务（无 HttpContext）里发送：IS4 默认实现会因取不到 HttpContext 抛异常，
+    //这里替换为可显式指定 issuer 的实现；有 HttpContext 的请求内场景行为不变
+    .AddBackChannelLogoutService<KickBackChannelLogoutService>();
 
 // IdentityModel 8.x 会把 JSON claim（如 act）写成嵌套数组，须在 token 生成后修正
 builder.Services.Replace(ServiceDescriptor.Transient<ITokenCreationService, JsonClaimTokenCreationService>());
+builder.Services.Replace(ServiceDescriptor.Transient<IRefreshTokenService, Masa.Auth.Web.Sso.Infrastructure.OnlineUser.DeviceLabelRefreshTokenService>());
 
 if (builder.Environment.IsDevelopment())
 {
@@ -206,6 +216,9 @@ builder.Services.AddHotUpdateAuthenticationExternal<AuthenticationExternalHandle
 
 builder.Services.AddScoped<IUserSession, ClientUserSession>();
 
+//踢人通知消费：Admin 删 grant 行 + 写水位线 + XADD auth:kick-requests，SSO 消费后发 backchannel logout
+builder.Services.AddHostedService<KickRequestConsumer>();
+
 builder.Services.AddSingleton<SsoAuthenticationStateCache>();
 builder.Services.AddScoped<AuthenticationStateProvider, SsoAuthenticationStateProvider>();
 builder.Services.AddLadpContext();
@@ -219,33 +232,16 @@ builder.Services.AddScoped<ActorPermissionClient>();
 
 builder.Services.AddValidatorsFromAssembly(Assembly.GetEntryAssembly());
 
-builder.Services.PostConfigure<CookieAuthenticationOptions>(
-    IdentityServerConstants.DefaultCookieAuthenticationScheme, options =>
-    {
-        var original = options.Events.OnValidatePrincipal;
-        options.Events.OnValidatePrincipal = async context =>
-        {
-            if (original != null)
-                await original(context);
-
-            var sub = context.Principal?.FindFirst("sub")?.Value;
-            if (sub != null)
-            {
-                var mux = context.HttpContext.RequestServices
-                    .GetRequiredService<IConnectionMultiplexer>();
-                var db = mux.GetDatabase();
-                if (await db.KeyExistsAsync($"kicked:{sub}"))
-                {
-                    context.RejectPrincipal();
-                    await context.HttpContext.SignOutAsync(
-                        IdentityServerConstants.DefaultCookieAuthenticationScheme);
-                    await db.KeyDeleteAsync($"kicked:{sub}");
-                }
-            }
-        };
-    });
+//踢人水位线：签发时刻早于 online:kicked-at:* 的 Cookie 一律拒绝（实现在 SsoKickWatermark）
+builder.Services.AddSsoKickWatermark();
 
 var app = builder.Build();
+
+// 登录 IP 与 Diagnostics 页面的"仅本机访问"判断读 Connection.RemoteIpAddress：SSO 在网关 / Ingress 之后时它是代理地址，
+// 所以把可信代理的 X-Forwarded-For 还原进去。必须在管线最前面（异常处理、HTTPS 重定向之前）；
+// 只转发 X-Forwarded-For（不碰 scheme / host，避免影响 IS4 的 issuer 与跳转）；
+// 设了 ASPNETCORE_FORWARDEDHEADERS_ENABLED=true 时宿主已处理，这里不重复。可信代理与前提见 ClientIpForwarding
+app.UseClientIpForwarding(builder.Configuration);
 
 // Configure the HTTP request pipeline.
 if (!app.Environment.IsDevelopment())

@@ -7,7 +7,7 @@ public class LoginOptions
 {
     public static bool AllowLocalLogin = true;
     public static bool AllowRememberLogin = true;
-    public static TimeSpan RememberMeLoginDuration = TimeSpan.FromDays(30);
+    // "记住我"的时长不在这里：它与门户会话行 TTL、踢人水位线 TTL 的下限必须同源，统一来自 OnlineUserConsts.SsoCookieMaxLifetime
     public static string InvalidCredentialsErrorMessage = "Invalid username or password";
     public static readonly string PhoneRegular = @"^\s{0}$|^((\+86)|(86))?(1[3-9][0-9])\d{8}$";
     public static readonly string EmailRegular = @"^\s{0}$|^\w+([-+.]\w+)*@\w+([-.]\w+)*\.\w+([-.]\w+)*$";

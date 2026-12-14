@@ -4,6 +4,34 @@
 namespace Masa.Auth.Service.Admin.Infrastructure.Authorization;
 
 /// <summary>
+/// 请求实际校验的权限码（纯函数，测试固定）：
+/// - 没写显式 Code：按请求路径推导（路径 → 小写、以 '.' 分隔），再补 <c>{appId}.</c> 前缀，与种子 Api 行的
+///   <c>ReplenishCode = {AppId}.{Code}</c> 对齐（踢人端点走这条）；
+/// - 写了显式 Code（如多个读端点共用的 <c>api.online-user.view</c>）：同样补 <c>{appId}.</c> 前缀后再比——
+///   此前显式 Code 被原样拿去和带前缀的 ReplenishCode 比，永远匹配不上，显式 Code 实际不可用；
+///   已经带了该前缀的写法不重复补。appId 取不到（策略里没有 DefaultRuleCodeRequirement）时保持原样，
+///   与旧行为一致（最终匹配不上而 403，不会放行）。
+/// </summary>
+internal static class MasaAuthorizeCode
+{
+    public static string Resolve(string? explicitCode, string appId, string requestPath)
+    {
+        if (string.IsNullOrWhiteSpace(explicitCode))
+        {
+            //dafault code rule
+            var derived = Regex.Replace(requestPath, @"\\", ".");
+            derived = Regex.Replace(derived, "/", ".").Trim('.').ToLower();
+            return $"{appId}.{derived}";
+        }
+
+        return string.IsNullOrEmpty(appId)
+               || explicitCode.StartsWith(appId + ".", StringComparison.OrdinalIgnoreCase)
+            ? explicitCode
+            : $"{appId}.{explicitCode}";
+    }
+}
+
+/// <summary>
 /// all route with delegate use Authorize Attribute into this,and will Authorization code
 /// </summary>
 public class CodeAuthorizationMiddlewareResultHandler : IAuthorizationMiddlewareResultHandler
@@ -57,13 +85,7 @@ public class CodeAuthorizationMiddlewareResultHandler : IAuthorizationMiddleware
         {
             appId = _multiEnvironmentMasaStackConfig.SetEnvironment(_multiEnvironmentUserContext.Environment ?? "").GetServiceId(requirement.Project);
         }
-        if (string.IsNullOrWhiteSpace(code))
-        {
-            //dafault code rule
-            code = Regex.Replace(context.Request.Path, @"\\", ".");
-            code = Regex.Replace(code, "/", ".").Trim('.').ToLower();
-            code = $"{appId}.{code}";
-        }
+        code = MasaAuthorizeCode.Resolve(code, appId, context.Request.Path);
 
         if (!(await _masaAuthorizeDataProvider.GetAllowCodesAsync(appId)).WildCardContains(code))
         {

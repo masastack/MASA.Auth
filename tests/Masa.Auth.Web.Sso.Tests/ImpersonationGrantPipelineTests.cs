@@ -13,6 +13,7 @@ using IdentityServer4.ResponseHandling;
 using IdentityServer4.Services;
 using IdentityServer4.Validation;
 using Masa.Auth.Web.Sso.Infrastructure.Oidc;
+using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 using Masa.Auth.Web.Sso.Infrastructure.Services;
 using Masa.Auth.Web.Sso.Infrastructure.Validations;
 using Masa.BuildingBlocks.Service.Caller;
@@ -118,6 +119,8 @@ public class ImpersonationGrantPipelineTests
             services.AddAuthentication();
             services.AddSingleton<IHttpContextAccessor>(_accessor);
             services.AddSingleton(DispatchProxy.Create<IAuthClient, StubAuthClient>());
+            // UserProfileService 依赖踢人水位线读取：本文件只关心 JWT 形态，没有任何水位线
+            services.AddSingleton<IKickWatermarkReader, NoKickWatermark>();
 
             // 与 AddAuthClient 相同的 caller 接线，底层换成桩
             var callerName = Masa.Contrib.StackSdks.Auth.Constants.DEFAULT_CLIENT_NAME;
@@ -216,6 +219,14 @@ public class ImpersonationGrantPipelineTests
                 Content = new StringContent(ticket, Encoding.UTF8, "application/json")
             });
         }
+    }
+
+    /// <summary>没有任何踢人水位线与客户端撤销标记。</summary>
+    sealed class NoKickWatermark : IKickWatermarkReader
+    {
+        public Task<long?> GetKickedAtMsAsync(string? sid, string? sub) => Task.FromResult<long?>(null);
+
+        public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => Task.FromResult(false);
     }
 
     /// <summary><see cref="UserProfileService"/> 只会取目标用户的自定义 claim，这里没有。</summary>
