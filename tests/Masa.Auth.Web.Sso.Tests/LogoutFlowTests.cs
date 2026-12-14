@@ -19,9 +19,9 @@ using Xunit;
 namespace Masa.Auth.Web.Sso.Tests;
 
 /// <summary>
-/// 登出入口（<see cref="AccountController.Logout(string)"/>）：
+/// 登出入口（<see cref="AccountController.Logout(string, string?)"/>）：
 /// - 带登录态的 GET 直接登出，签出之前先终止整个浏览器会话（水位线 + 删 grant），终止失败不阻断登出；
-/// - 跨站导航（Sec-Fetch-Site: cross-site）一律不登出——任何站点都能让用户的浏览器 GET 这个地址（ASVS 10.6.2），
+/// - 跨站导航（Sec-Fetch-Site: cross-site，模型绑定进 <c>secFetchSite</c> 参数）一律不登出——任何站点都能让用户的浏览器 GET 这个地址（ASVS 10.6.2），
 ///   第三方站点放链接 / 图片 / iframe 不能强制登出用户；
 /// - 头缺失（2019 年前的老浏览器）、none / same-origin / same-site 照常登出。
 /// 直接调用控制器方法：控制器依赖的服务全部用桩替换，所有副作用按发生顺序记进同一份日志，用来断言"签出之前"。
@@ -39,7 +39,7 @@ public class LogoutFlowTests
         var rig = new Rig { SecFetchSite = "same-origin" };
         var controller = rig.Build();
 
-        var result = await controller.Logout("own-id");
+        var result = await controller.Logout("own-id", rig.SecFetchSite);
 
         var redirect = Assert.IsType<RedirectResult>(result);
         Assert.Equal("/Account/Logout/Loggedout?logoutId=own-id", redirect.Url);
@@ -55,7 +55,7 @@ public class LogoutFlowTests
         var rig = new Rig { CreatedLogoutId = "created-id" };
         var controller = rig.Build();
 
-        var result = await controller.Logout();
+        var result = await controller.Logout(secFetchSite: rig.SecFetchSite);
 
         var redirect = Assert.IsType<RedirectResult>(result);
         Assert.Equal("/Account/Logout/Loggedout?logoutId=created-id", redirect.Url);
@@ -75,7 +75,7 @@ public class LogoutFlowTests
         var rig = new Rig { SecFetchSite = fetchSite };
         var controller = rig.Build();
 
-        var result = await controller.Logout("own-id");
+        var result = await controller.Logout("own-id", rig.SecFetchSite);
 
         Assert.IsType<RedirectResult>(result);
         Assert.Contains("sign-out", rig.Log);
@@ -89,7 +89,7 @@ public class LogoutFlowTests
         var rig = new Rig { SecFetchSite = "cross-site" };
         var controller = rig.Build();
 
-        var result = await controller.Logout("own-id");
+        var result = await controller.Logout("own-id", rig.SecFetchSite);
 
         var redirect = Assert.IsType<RedirectResult>(result);
         Assert.Equal("/", redirect.Url);
@@ -104,7 +104,7 @@ public class LogoutFlowTests
         var rig = new Rig { Authenticated = false, SecFetchSite = "cross-site" };
         var controller = rig.Build();
 
-        var result = await controller.Logout("whatever");
+        var result = await controller.Logout("whatever", rig.SecFetchSite);
 
         var redirect = Assert.IsType<RedirectResult>(result);
         Assert.Equal("/Account/Logout/Loggedout?logoutId=whatever", redirect.Url);
@@ -259,10 +259,6 @@ public class LogoutFlowTests
             Http.User = Authenticated
                 ? new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", Sub) }, "test"))
                 : new ClaimsPrincipal(new ClaimsIdentity());
-            if (SecFetchSite != null)
-            {
-                Http.Request.Headers["Sec-Fetch-Site"] = SecFetchSite;
-            }
             if (RequestCookies != null)
             {
                 Http.Request.Headers.Cookie = RequestCookies;

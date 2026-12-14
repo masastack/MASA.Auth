@@ -1,6 +1,8 @@
 // Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using Duende.AspNetCore.Authentication.OAuth2Introspection;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -126,6 +128,22 @@ public static class MixedBearerAuthenticationExtensions
     /// 避免 SSO 挂起时拖住资源端热路径（默认 HttpClient 超时 100s 不可接受）</summary>
     static readonly TimeSpan IntrospectionBackchannelTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// introspection 后端的 TLS 证书校验（内网/开发环境自签证书豁免，镜像 JwtBearer 的 BackchannelHttpHandler）：
+    /// 链校验通过照常放行；失败时仅放行自签证书（Subject 与 Issuer 相同）。
+    /// 其余一律拒绝：过期、主机名不匹配、CA 签发但不受信任的证书不再豁免——
+    /// 经 IP 访问但持有受信 CA 域名证书的部署请改用域名访问或自签证书。
+    /// </summary>
+    static bool AcceptIntranetCertificate(object? sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors sslPolicyErrors)
+    {
+        if (sslPolicyErrors == SslPolicyErrors.None)
+        {
+            return true;
+        }
+
+        return certificate != null && certificate.Subject == certificate.Issuer;
+    }
+
     public static AuthenticationBuilder AddMixedBearerAuthentication(
         this AuthenticationBuilder builder,
         string authority,
@@ -186,8 +204,7 @@ public static class MixedBearerAuthenticationExtensions
                 client.Timeout = IntrospectionBackchannelTimeout;
             })
             .UseSocketsHttpHandler(static (handler, _) =>
-                // 与 JwtBearer 的 ServerCertificateCustomValidationCallback=>true 等价：豁免自签证书（内网/开发环境）
-                handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true);
+                handler.SslOptions.RemoteCertificateValidationCallback = AcceptIntranetCertificate);
 
         builder.AddOAuth2Introspection(AuthSchemes.Introspection, options =>
         {

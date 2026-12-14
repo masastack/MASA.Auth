@@ -159,7 +159,9 @@ public class AccountController : Controller
     /// 没有这个头的老浏览器（2019 年前）按放行处理，退化为旧行为（GET 可直接登出）。
     /// </summary>
     [HttpGet]
-    public async Task<IActionResult> Logout(string logoutId = "")
+    public async Task<IActionResult> Logout(
+        string logoutId = "",
+        [FromHeader(Name = "Sec-Fetch-Site")] string? secFetchSite = null)
     {
         if (User.Identity?.IsAuthenticated != true)
         {
@@ -167,7 +169,7 @@ public class AccountController : Controller
             return Redirect(LoggedOutUrl(logoutId));
         }
 
-        if (Request.Headers.TryGetValue("Sec-Fetch-Site", out var fetchSite) && fetchSite == "cross-site")
+        if (secFetchSite == "cross-site")
         {
             // 跨站导航（第三方站点的链接 / 图片 / iframe）：不登出。用户仍处于登录态，回到首页
             return Redirect("/");
