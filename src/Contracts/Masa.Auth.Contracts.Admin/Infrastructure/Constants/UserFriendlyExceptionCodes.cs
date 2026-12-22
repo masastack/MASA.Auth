@@ -98,6 +98,9 @@ public static class UserFriendlyExceptionCodes
     public const string THIRDPARTYUSER_BIND_EXIST = "ThirdPartyUserBindExist";
     public const string WEBHOOK_NOT_EXIST = "WebhookNotExist";
 
+    /// <summary>人员同步创建账号前未在系统设置中配置员工默认密码。</summary>
+    public const string STAFF_DEFAULT_PASSWORD_NOT_CONFIGURED = "StaffDefaultPasswordNotConfigured";
+
     /// <summary>旧版模拟登录：票据不存在或已过期。</summary>
     [Obsolete(LegacyImpersonationConsts.ObsoleteMessage)]
     public const string IMPERSONATION_TOKEN_ERROR_MESSAGE = "ImpersonationTokenErrorMessage";

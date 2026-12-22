@@ -103,5 +103,6 @@
   "ImpersonationNotAuthorized": "无权模拟登录该用户",
   "ImpersonationSelfNotAllowed": "不能模拟登录自己",
   "ImpersonationClientNotConfigured": "模拟登录未配置：DCC 的 auth-service 应用下缺少 Impersonation 配置对象（ClientId/ClientSecret），请联系管理员配置",
-  "ImpersonationTokenExchangeFailed": "模拟登录令牌交换失败，请稍后重试"
+  "ImpersonationTokenExchangeFailed": "模拟登录令牌交换失败，请稍后重试",
+  "StaffDefaultPasswordNotConfigured": "未配置员工默认密码，请先在系统设置中设置默认密码后再同步人员"
 }
