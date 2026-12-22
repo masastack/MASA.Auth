@@ -134,7 +134,12 @@ public class StaffCommandHandler
 
         var defaultPasswordQuery = new StaffDefaultPasswordQuery();
         await _eventBus.PublishAsync(defaultPasswordQuery);
-        string defaultPassword = defaultPasswordQuery.Result.DefaultPassword.WhenNullOrEmptyReplace(DefaultUserAttributes.Password);
+        //默认密码必须先在系统设置中配置（Redis 缓存 STAFF_DEFAULT_PASSWORD），不再提供硬编码兜底
+        string defaultPassword = defaultPasswordQuery.Result.DefaultPassword;
+        if (string.IsNullOrWhiteSpace(defaultPassword))
+        {
+            throw new UserFriendlyException(errorCode: UserFriendlyExceptionCodes.STAFF_DEFAULT_PASSWORD_NOT_CONFIGURED);
+        }
         //sync user
         for (var i = 0; i < syncStaffs.Count; i++)
         {

@@ -225,3 +225,7 @@ packages/
 
 .idea
 .DS_Store
+
+# SSO 证书由部署环境挂载/注入，不入库（仅保留目录占位）
+src/Web/Masa.Auth.Web.Sso/ssl/*
+!src/Web/Masa.Auth.Web.Sso/ssl/.gitkeep

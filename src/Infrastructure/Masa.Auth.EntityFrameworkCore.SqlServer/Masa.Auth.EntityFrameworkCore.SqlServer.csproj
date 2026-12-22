@@ -15,10 +15,4 @@
 	  </PackageReference>
   </ItemGroup>
 
-  <ItemGroup>
-    <None Update="appsettings.SqlServer.json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-  </ItemGroup>
-
 </Project>

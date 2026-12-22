@@ -5,7 +5,6 @@ namespace Masa.Auth.Contracts.Admin;
 
 public static class DefaultUserAttributes
 {
-    public const string Password = "masa1234";
     public const string MaleAvatar = "https://cdn.masastack.com/stack/images/avatar/mr.chen.svg";
     public const string FemaleAvatar = "https://cdn.masastack.com/stack/images/avatar/ms.qu.svg";
 
