@@ -14,7 +14,7 @@ services:
      ports:
        - "1433:1433"
      environment:
-      - SA_PASSWORD=P@ssw0rd
+      - SA_PASSWORD=${SA_PASSWORD}
       - ACCEPT_EULA=Y
 
   masa.auth.web.admin:
