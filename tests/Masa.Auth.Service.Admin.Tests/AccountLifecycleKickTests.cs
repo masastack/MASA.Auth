@@ -470,7 +470,8 @@ public class AccountLifecycleKickTests : IDisposable
             NewRealUserDomainService(unitOfWork),
             StubProxy.Create<IThirdPartyUserRepository>(),
             NullLogger<LdapDomainService>.Instance,
-            NewKickService(redis));
+            NewKickService(redis),
+            StubProxy.Create<IEventBus>());
         //GetIdentityProviderAsync 通过领域事件总线查询 LDAP 身份提供者
         service.SetDomainEventBus(StubProxy.Create<IDomainEventBus>((method, args) =>
         {

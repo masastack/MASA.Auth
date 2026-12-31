@@ -66,3 +66,28 @@ public class KeyEchoI18nProxy : DispatchProxy
         return returnType.IsValueType && returnType != typeof(void) ? Activator.CreateInstance(returnType) : null;
     }
 }
+
+/// <summary>空 Redis 连接桩：供自建轻量 DI 宿主的 UserProfileService 解析 IConnectionMultiplexer（测试不触发真实 Redis）。</summary>
+internal static class TestRedis
+{
+    internal static StackExchange.Redis.IConnectionMultiplexer Create() =>
+        DispatchProxy.Create<StackExchange.Redis.IConnectionMultiplexer, NoopRedisMuxProxy>();
+}
+
+public class NoopRedisMuxProxy : DispatchProxy
+{
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        if (targetMethod == null) return null;
+        if (targetMethod.ReturnType == typeof(Task)) return Task.CompletedTask;
+        if (targetMethod.ReturnType.IsGenericType && targetMethod.ReturnType.GetGenericTypeDefinition() == typeof(Task<>))
+        {
+            var t = targetMethod.ReturnType.GetGenericArguments()[0];
+            var val = t.IsValueType ? Activator.CreateInstance(t) : null;
+            return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(t).Invoke(null, new[] { val });
+        }
+        if (targetMethod.ReturnType.IsInterface)
+            return DispatchProxy.Create(targetMethod.ReturnType, typeof(NoopRedisMuxProxy));
+        return null;
+    }
+}

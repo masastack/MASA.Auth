@@ -1,0 +1,13 @@
+{
+  "name": "masa-auth-mcp-interop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Official MCP TypeScript SDK end-to-end interoperability check for MASA.Auth Admin /mcp",
+  "scripts": {
+    "verify": "node verify-interop.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.20.0"
+  }
+}

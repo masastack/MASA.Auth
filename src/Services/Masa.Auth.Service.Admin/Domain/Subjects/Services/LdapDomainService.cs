@@ -1,5 +1,7 @@
 // Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
+using Masa.Auth.Service.Admin.Application.Agents;
+
 namespace Masa.Auth.Service.Admin.Domain.Subjects.Services;
 
 public class LdapDomainService : DomainService
@@ -9,19 +11,22 @@ public class LdapDomainService : DomainService
     private readonly IThirdPartyUserRepository _thirdPartyUserRepository;
     private readonly ILogger<LdapDomainService> _logger;
     private readonly UserKickDomainService _userKickDomainService;
+    private readonly IEventBus _eventBus;
 
     public LdapDomainService(
         AuthDbContext authDbContext,
         UserDomainService userDomainService,
         IThirdPartyUserRepository thirdPartyUserRepository,
         ILogger<LdapDomainService> logger,
-        UserKickDomainService userKickDomainService)
+        UserKickDomainService userKickDomainService,
+        IEventBus eventBus)
     {
         _authDbContext = authDbContext;
         _userDomainService = userDomainService;
         _thirdPartyUserRepository = thirdPartyUserRepository;
         _logger = logger;
         _userKickDomainService = userKickDomainService;
+        _eventBus = eventBus;
     }
 
     public async Task SyncLdapUserAsync(IList<LdapUser> ldapUsers)
@@ -141,6 +146,7 @@ public class LdapDomainService : DomainService
         foreach (var userId in disabledUserIds.Where(persistedUserIds.Contains))
         {
             await _userKickDomainService.KickAllBestEffortAsync(userId);
+            await _eventBus.PublishAsync(new DisableAgentsOwnedByUserCommand(userId));
         }
     }
 

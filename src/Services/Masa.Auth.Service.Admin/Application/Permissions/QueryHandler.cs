@@ -368,6 +368,9 @@ public class QueryHandler
                                 && p.Type == PermissionTypes.Menu && userPermissionIds.Contains(p.Id) && p.Enabled)).Adapt<List<CachePermission>>();
         }
         menus = menus.Where(p => p.AppId == appMenuListQuery.AppId && p.Type == PermissionTypes.Menu && userPermissionIds.Contains(p.Id) && p.Enabled).ToList();
+        // 无 Url 且下挂的不是子菜单（只挂 Element）的 Menu 是纯授权分组节点（如 MCP 工具权限分组），不作为导航菜单下发；
+        // 不影响 RolePermission/SSO（无 Url 但有子菜单）和 User（有 Url 且只挂 Element 的页面菜单）
+        menus = menus.Where(p => !string.IsNullOrWhiteSpace(p.Url) || menus.Any(child => child.ParentId == p.Id)).ToList();
         appMenuListQuery.Result = GetMenus(menus, Guid.Empty);
 
         List<MenuModel> GetMenus(List<CachePermission> allMenus, Guid parentId)

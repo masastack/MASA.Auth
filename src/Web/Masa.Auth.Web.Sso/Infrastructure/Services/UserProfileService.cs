@@ -1,7 +1,11 @@
 ﻿// Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
+using System.Text.Json;
+using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
+using Masa.Auth.Web.Sso.Infrastructure.Mcp;
 using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
+using StackExchange.Redis;
 
 namespace Masa.Auth.Web.Sso.Infrastructure.Services;
 
@@ -11,21 +15,62 @@ public class UserProfileService : IProfileService
     readonly IHttpContextAccessor _httpContextAccessor;
     readonly IKickWatermarkReader _kickWatermarkReader;
     readonly ILogger<UserProfileService> _logger;
+    readonly IConnectionMultiplexer _mux;
+    readonly IMcpResourceCatalog _mcpCatalog;
 
     public UserProfileService(
         IAuthClient authClient,
         IHttpContextAccessor httpContextAccessor,
         IKickWatermarkReader kickWatermarkReader,
-        ILogger<UserProfileService> logger)
+        ILogger<UserProfileService> logger,
+        IConnectionMultiplexer mux,
+        IMcpResourceCatalog mcpCatalog)
     {
         _authClient = authClient;
         _httpContextAccessor = httpContextAccessor;
         _kickWatermarkReader = kickWatermarkReader;
         _logger = logger;
+        _mux = mux;
+        _mcpCatalog = mcpCatalog ?? throw new ArgumentNullException(nameof(mcpCatalog));
     }
 
     public async Task GetProfileDataAsync(ProfileDataRequestContext context)
     {
+        // 面向 MCP 工具的 Access Token 按 OAuth scope 声明的 UserClaims 白名单发 claim（默认不外发手机号/员工 ID 等 PII）；
+        // 非 MCP 的人类普通令牌保持原有全量 claim 行为不变。
+        if (await IsMcpResourceTokenAsync(context))
+        {
+            var requestedTypes = new HashSet<string>(context.RequestedClaimTypes ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
+            var allowedTypes = new HashSet<string>(requestedTypes, StringComparer.Ordinal)
+            {
+                // 委派归因 claim 属于安全核心语义必须放行；用户业务 PII claim 仍受 scope 白名单约束
+                Mcp.McpTokenConstants.AgentIdClaim,
+                Mcp.McpTokenConstants.PrincipalTypeClaim,
+                "act"
+            };
+
+            foreach (var c in context.Subject.Claims)
+            {
+                if (allowedTypes.Contains(c.Type) || c.Type == "sub")
+                    context.IssuedClaims.Add(new Claim(c.Type, c.Value, c.ValueType));
+            }
+
+            if (requestedTypes.Count > 0)
+            {
+                var subValue = context.Subject.Claims.FirstOrDefault(c => c.Type == IdentityClaimConsts.USER_ID)?.Value;
+                if (Guid.TryParse(subValue, out var uid))
+                {
+                    var claimValues = await _authClient.UserService.GetClaimValuesAsync(uid);
+                    foreach (var cv in claimValues)
+                    {
+                        if (requestedTypes.Contains(cv.Key))
+                            AddOrUpdateClaims(context.IssuedClaims, new Claim(cv.Key, cv.Value), x => x.Type == cv.Key);
+                    }
+                }
+            }
+            return;
+        }
+
         var claims = context.Subject.Claims.ToList();
         context.IssuedClaims.AddRange(claims);
 
@@ -46,8 +91,33 @@ public class UserProfileService : IProfileService
         }
     }
 
+    async Task<bool> IsMcpResourceTokenAsync(ProfileDataRequestContext context)
+    {
+        // 同时覆盖 access_token 签发与 /connect/userinfo（不能只靠 token 请求表单带 resource 判断，避免省略 resource 绕过 PII 过滤）
+        var caller = context.Caller;
+        if (!caller.Equals(IdentityServerConstants.ProfileDataCallers.ClaimsProviderAccessToken, StringComparison.Ordinal)
+            && !caller.Equals(IdentityServerConstants.ProfileDataCallers.UserInfoEndpoint, StringComparison.Ordinal))
+            return false;
+
+        var mcpScopes = await _mcpCatalog.GetScopeNamesAsync();
+        var resources = context.RequestedResources ?? context.ValidatedRequest?.ValidatedResources;
+        if (mcpScopes.Count > 0)
+        {
+            if (resources?.Resources?.ApiScopes?.Any(s => s.Name != null && mcpScopes.Contains(s.Name)) == true)
+                return true;
+
+            if (context.Subject?.FindAll("scope").SelectMany(c => c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                .Any(mcpScopes.Contains) == true)
+                return true;
+        }
+
+        // 兜底：请求携带了 RFC 8707 resource 参数即按面向资源的 OAuth 2.1 令牌处理，目录快照暂不可用时也不外泄 PII
+        return context.ValidatedRequest?.Raw?.GetValues("resource") is { Length: > 0 };
+    }
+
     /// <summary>
-    /// IS4 用它判断"该用户的这个令牌是否仍被允许使用"。这里只接入一件事：Admin 踢人写下的水位线。
+    /// IS4 用它判断"该用户的这个令牌是否仍被允许使用"。这里只查两类撤销水位线：用户踢人水位线、Agent 撤销水位线
+    /// （不实现 JWT 单 token 黑名单；IS4 原生 <c>/connect/revocation</c> 只撤 refresh / reference token）。
     ///
     /// 只在 <see cref="IdentityServerConstants.ProfileIsActiveCallers.AccessTokenValidation"/> 时检查：
     /// <c>ITokenValidator.ValidateAccessTokenAsync</c> 校验 JWT 访问令牌成功后会回调这里
@@ -110,7 +180,35 @@ public class UserProfileService : IProfileService
         {
             _logger.LogWarning(ex, "Failed to read kick watermark for subject {SubjectId}; treating the token as active", sub);
         }
+
+        // Agent 撤销水位线（手动吊销/停用/删除 Agent 时写入）：只对含 agent_id 的 Agent 令牌查一次 Redis；普通人类令牌零额外查询
+        if (context.IsActive && ResolveAgentId(subject) is Guid agentId)
+        {
+            try
+            {
+                var value = await _mux.GetDatabase().StringGetAsync(AgentAuthRedisKeys.RevokedAtKey(agentId))
+                    .WaitAsync(TimeSpan.FromMilliseconds(300));
+                var iat = TryGetLongClaim(subject, "iat") ?? TryGetLongClaim(subject, "auth_time");
+                if (value.HasValue && AgentAuthRedisKeys.IsRevokedByWatermark(value.ToString(), iat))
+                {
+                    context.IsActive = false;
+                    _logger.LogInformation("Access token revoked by Agent revocation watermark for agent {AgentId}", agentId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed checking Agent revocation watermark in Redis for agent {AgentId}; failing closed for agent token", agentId);
+                context.IsActive = false;
+            }
+        }
     }
+
+    // 只认明确的 agent_id claim：管理员模拟 token 的 act.sub 是管理员用户 Id，不能误当 AgentId 去查水位线并在 Redis 故障时误拒
+    static Guid? ResolveAgentId(ClaimsPrincipal subject) =>
+        Guid.TryParse(subject.FindFirst(Mcp.McpTokenConstants.AgentIdClaim)?.Value, out var id) ? id : null;
+
+    static long? TryGetLongClaim(ClaimsPrincipal subject, string type) =>
+        long.TryParse(subject.FindFirst(type)?.Value, out var v) ? v : null;
 
     private async Task AddThirdPartyClaimsAsync(ProfileDataRequestContext context, Guid userId)
     {

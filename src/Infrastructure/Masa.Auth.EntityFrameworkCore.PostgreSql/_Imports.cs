@@ -1,4 +1,6 @@
 ﻿global using Microsoft.EntityFrameworkCore;
+global using Masa.Auth.Contracts.Admin.Agents;
+global using Masa.Auth.Domain.Agents.Aggregates;
 global using Masa.Auth.Domain.GlobalNavs.Aggregates;
 global using Masa.Auth.Domain.Logs.Aggregates;
 global using Masa.Auth.Domain.Organizations.Aggregates;

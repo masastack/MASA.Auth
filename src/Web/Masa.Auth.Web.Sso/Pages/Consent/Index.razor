@@ -16,7 +16,34 @@
         </MCardTitle>
         <MCardText Style="height: auto;">
 
-            @if (_viewModel.ClientLogoUrl != null)
+            @if (!string.IsNullOrEmpty(_viewModel.ClientIdHostname))
+            {
+                <div class="mb-3 p-2 grey lighten-4 rounded">
+                    <div class="font-weight-bold">@T("ConsentClientDomain"): @_viewModel.ClientIdHostname</div>
+                    <div class="text-caption text-truncate">@T("ConsentClientId"): @_viewModel.ClientIdUrl</div>
+                </div>
+            }
+            @if (_viewModel.IsUnregisteredCimd)
+            {
+                <div class="mb-3 text-caption amber--text text--darken-4">
+                    @T("ConsentUnregisteredCimdWarning")
+                </div>
+            }
+            @if (_viewModel.IsUnregisteredCimd && !string.IsNullOrEmpty(_viewModel.RedirectUriHostname))
+            {
+                <div class="mb-3 text-caption">
+                    <div>@T("ConsentRedirectHost"): <b>@_viewModel.RedirectUriHostname</b></div>
+                    <div class="text-truncate">@T("ConsentRedirectUri"): @_viewModel.RedirectUri</div>
+                    @if (_viewModel.IsLoopbackRedirect)
+                    {
+                        <div class="amber--text text--darken-3 mt-1">
+                            @T("ConsentLoopbackWarning")
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (!string.IsNullOrEmpty(_viewModel.ClientLogoUrl))
             {
                 <div class="text-center mt-4"><img style="max-height:120px;max-width:120px;" src="@_viewModel.ClientLogoUrl"></div>
             }
@@ -51,7 +78,7 @@
         @*<MButton Class="mt-6 rounded-4 text-btn primary--text" Block OnClick="()=>OnConsent(false)" Height=46 Width=340>@T("Reject")</MButton>*@
 
         <div class="full-width text-center mt-4">
-            @if (_viewModel.ClientUrl != null)
+            @if (!string.IsNullOrEmpty(_viewModel.ClientUrl))
             {
                 <MButton class="ma-2" Href="@_viewModel.ClientUrl" Outlined Color="indigo">
                     <MIcon>mdi-keyboard-return</MIcon>

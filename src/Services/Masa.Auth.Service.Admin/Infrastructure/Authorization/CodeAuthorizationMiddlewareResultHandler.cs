@@ -1,6 +1,8 @@
 ﻿// Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
+using Masa.Auth.Service.Admin.Mcp;
+
 namespace Masa.Auth.Service.Admin.Infrastructure.Authorization;
 
 /// <summary>
@@ -59,6 +61,16 @@ public class CodeAuthorizationMiddlewareResultHandler : IAuthorizationMiddleware
         //Enhance the default challenge or forbid responses.
         var endpoint = context.GetEndpoint();
         var masaAuthorizeAttribute = endpoint?.Metadata.GetMetadata<MasaAuthorizeAttribute>();
+        var requirement = policy.Requirements.Where(r => r is DefaultRuleCodeRequirement)
+            .Select(r => r as DefaultRuleCodeRequirement).FirstOrDefault();
+
+        // 非 MASA RBAC 权限策略（例如 SDK 的 /mcp 独立 audience/scope 授权策略）：严格交给默认处理器执行
+        // authorizeResult（MCP 的 403 insufficient_scope 挑战头由 SDK 外层的 McpAuthorizationMiddlewareResultHandler 装饰器统一输出）。
+        if (masaAuthorizeAttribute == null && requirement == null)
+        {
+            await defaultHandler.HandleAsync(next, context, policy, authorizeResult);
+            return;
+        }
 
         if (masaAuthorizeAttribute == null && context.User.Identity?.IsAuthenticated is true)
         {
@@ -79,8 +91,6 @@ public class CodeAuthorizationMiddlewareResultHandler : IAuthorizationMiddleware
         
         var code = masaAuthorizeAttribute?.Code;
         var appId = string.Empty;
-        var requirement = policy.Requirements.Where(r => r is DefaultRuleCodeRequirement)
-                .Select(r => r as DefaultRuleCodeRequirement).FirstOrDefault();
         if (requirement != null)
         {
             appId = _multiEnvironmentMasaStackConfig.SetEnvironment(_multiEnvironmentUserContext.Environment ?? "").GetServiceId(requirement.Project);

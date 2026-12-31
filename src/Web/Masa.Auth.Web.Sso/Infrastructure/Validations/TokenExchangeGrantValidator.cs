@@ -11,6 +11,7 @@ public class TokenExchangeGrantValidator : BaseGrantValidator, IExtensionGrantVa
 {
     readonly ITokenValidator _tokenValidator;
     readonly ActorPermissionClient _actorPermissionClient;
+    readonly Masa.Auth.Web.Sso.Infrastructure.Agents.AgentOBOExchangeSupport _agentOBO;
 
     /// <summary>模拟 access token 最长有效期（秒）。</summary>
     public const int MaxAccessTokenLifetimeSeconds = 900;
@@ -30,11 +31,13 @@ public class TokenExchangeGrantValidator : BaseGrantValidator, IExtensionGrantVa
         IAuthClient authClient,
         ITokenValidator tokenValidator,
         ActorPermissionClient actorPermissionClient,
-        ILogger<TokenExchangeGrantValidator> logger)
+        ILogger<TokenExchangeGrantValidator> logger,
+        Masa.Auth.Web.Sso.Infrastructure.Agents.AgentOBOExchangeSupport agentOBO)
         : base(authClient, logger)
     {
         _tokenValidator = tokenValidator;
         _actorPermissionClient = actorPermissionClient;
+        _agentOBO = agentOBO;
     }
 
     public async Task ValidateAsync(ExtensionGrantValidationContext context)
@@ -43,6 +46,23 @@ public class TokenExchangeGrantValidator : BaseGrantValidator, IExtensionGrantVa
 
         try
         {
+            // Agent OBO 委派分支（subject_token_type = access_token）与原有管理员模拟（user-id）严格隔离，互不影响；
+            // 置于统一 try/catch 内，确保下游查询或日志异常也返回标准 OAuth JSON 错误而非 HTTP 500 HTML
+            if (string.Equals(context.Request.Raw[OidcConstants.TokenRequest.SubjectTokenType],
+                    Mcp.McpTokenConstants.SubjectTokenTypeAccessToken, StringComparison.Ordinal))
+            {
+                var audit = await _agentOBO.ValidateAsync(context);
+                if (audit != null && context.Result?.IsError != true)
+                {
+                    await RecordTokenOperationLogAsync(
+                        new UserModel { Id = audit.UserId, DisplayName = audit.AgentCode },
+                        $"Agent委派Token获取：Agent {audit.AgentCode}({audit.AgentId}) 代表用户 {audit.UserId} 通过客户端 {client.ClientId} 换发目标 {audit.ResourceName} 的受限Token（scope: {audit.ScopeSummary}）",
+                        client.ClientId,
+                        nameof(TokenExchangeGrantValidator));
+                }
+                return;
+            }
+
             // 仅机密客户端：公开 client_id 不能单独承担「谁在发起模拟」这一层保证
             if (!client.RequireClientSecret)
             {

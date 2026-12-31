@@ -148,6 +148,11 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
     {
         options.UserInteraction.ErrorUrl = "/error/500";
         options.Events.RaiseSuccessEvents = true;
+        // 支持 CIMD URL 型 client_id（DB 列 nvarchar(200)，IS4 4.1.2 默认上限 100）
+        options.InputLengthRestrictions.ClientId = 200;
+        // 固定外部 issuer（RFC 8707 aud / RFC 9207 iss 稳定性要求）：显式配置优先，缺省回退到与 Admin 同源的 GetSsoDomain()
+        var configuredIssuer = builder.Configuration["IdentityServer:IssuerUri"];
+        options.IssuerUri = (string.IsNullOrWhiteSpace(configuredIssuer) ? masaStackConfig.GetSsoDomain() : configuredIssuer).TrimEnd('/');
     })
     .AddOperationalStore<PersistedGrantDbContext>(options =>
     {
@@ -165,6 +170,8 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
     .AddResourceOwnerValidator<ResourceOwnerPasswordValidator>()
     .AddProfileService<UserProfileService>()
     .AddCustomTokenRequestValidator<CustomTokenRequestValidator>()
+    .AddCustomAuthorizeRequestValidator<Masa.Auth.Web.Sso.Infrastructure.Mcp.McpAuthorizeRequestValidator>()
+    .AddRedirectUriValidator<Masa.Auth.Web.Sso.Infrastructure.Mcp.McpRedirectUriValidator>()
     .AddAuthorizeInteractionResponseGenerator<Masa.Auth.Web.Sso.Infrastructure.OnlineUser.ClientSessionInteraction>()
     .AddExtensionGrantValidator<PhoneCodeGrantValidator>()
     .AddExtensionGrantValidator<EmailCodeGrantValidator>()
@@ -186,6 +193,31 @@ var identityServerBuilder = builder.Services.AddOidcCacheStorage(redisOption)
 // IdentityModel 8.x 会把 JSON claim（如 act）写成嵌套数组，须在 token 生成后修正
 builder.Services.Replace(ServiceDescriptor.Transient<ITokenCreationService, JsonClaimTokenCreationService>());
 builder.Services.Replace(ServiceDescriptor.Transient<IRefreshTokenService, Masa.Auth.Web.Sso.Infrastructure.OnlineUser.DeviceLabelRefreshTokenService>());
+
+// ==================== Agent 与 MCP OAuth 2.1 扩展注册（在 AddIdentityServer 链之后统一覆盖接口实现） ====================
+builder.Services.AddMemoryCache();
+builder.Services.AddTransient<Masa.Auth.Web.Sso.Infrastructure.Stores.MasaClientStore>();
+builder.Services.AddTransient<Masa.Auth.Web.Sso.Infrastructure.Cimd.CimDClientStore>();
+builder.Services.Replace(ServiceDescriptor.Transient<IClientStore, Masa.Auth.Web.Sso.Infrastructure.Agents.AgentMcpClientStore>());
+
+builder.Services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Cimd.CimDMetadataFetcher>();
+builder.Services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Cimd.ICimDOutboundRateLimiter, Masa.Auth.Web.Sso.Infrastructure.Cimd.CimDOutboundRateLimiter>();
+builder.Services.AddScoped<Masa.Auth.Web.Sso.Infrastructure.Cimd.CimDMetadataResolver>();
+
+builder.Services.AddScoped<Masa.Auth.Web.Sso.Infrastructure.Agents.IAgentCatalogClient, Masa.Auth.Web.Sso.Infrastructure.Agents.AgentCatalogClient>();
+builder.Services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Mcp.IMcpResourceCatalog, Masa.Auth.Web.Sso.Infrastructure.Mcp.McpResourceCatalog>();
+builder.Services.AddScoped<Masa.Auth.Web.Sso.Infrastructure.Agents.AgentOBOExchangeSupport>();
+builder.Services.TryAddTransient<IdentityServer4.Validation.StrictRedirectUriValidator>();
+
+// 使用 IS4 公共具体实现作为内层，再替换接口包装（避免自注入循环）
+builder.Services.TryAddTransient<IdentityServer4.ResponseHandling.DiscoveryResponseGenerator>();
+builder.Services.Replace(ServiceDescriptor.Transient<IdentityServer4.ResponseHandling.IDiscoveryResponseGenerator, Masa.Auth.Web.Sso.Infrastructure.Mcp.McpDiscoveryResponseGenerator>());
+
+builder.Services.TryAddTransient<IdentityServer4.Validation.DefaultResourceValidator>();
+builder.Services.Replace(ServiceDescriptor.Transient<IResourceValidator, Masa.Auth.Web.Sso.Infrastructure.Mcp.McpResourceValidator>());
+
+// RFC 7009 /connect/revocation 使用 IS4 原生实现（只撤销 refresh / reference token）。
+// 不实现 JWT 单 token 黑名单：MCP/Agent JWT 依赖分钟级短 TTL + 用户踢人水位线 + Agent 撤销水位线熔断。
 
 if (builder.Environment.IsDevelopment())
 {
@@ -305,6 +337,10 @@ app.UseRouting();
 app.UseCors("AllowAllOrigins");
 #endif
 
+// MCP OAuth 2.1 响应处理（RFC 9207 iss、CIMD 防开放重定向），须在 UseIdentityServer 之前包装
+app.UseMiddleware<Masa.Auth.Web.Sso.Infrastructure.Mcp.McpAuthorizeResponseMiddleware>();
+app.UseMiddleware<Masa.Auth.Web.Sso.Infrastructure.Mcp.McpTokenResponseMiddleware>();
+
 app.UseIdentityServer();
 // This cookie policy fixes login issues with Chrome 80+ using HHTP
 app.UseCookiePolicy(new CookiePolicyOptions { MinimumSameSitePolicy = SameSiteMode.Lax });
@@ -312,6 +348,16 @@ app.UseCookiePolicy(new CookiePolicyOptions { MinimumSameSitePolicy = SameSiteMo
 app.UseAuthentication()
    .UseAuthorizationExternal();
 app.UseAuthorization();
+
+// RFC 8414 授权服务器元数据（IS4 4.1.2 仅内置 openid-configuration；提供两个端点供 MCP 客户端按任一发现顺序拉取）
+app.MapGet("/.well-known/oauth-authorization-server", async (HttpContext httpContext, IdentityServer4.ResponseHandling.IDiscoveryResponseGenerator generator) =>
+{
+    var baseUrl = httpContext.GetIdentityServerBaseUrl();
+    var issuer = httpContext.GetIdentityServerIssuerUri();
+    var doc = await generator.CreateDiscoveryDocumentAsync(baseUrl, issuer);
+    httpContext.Response.Headers["Access-Control-Allow-Origin"] = "*";
+    return Results.Json(doc, statusCode: StatusCodes.Status200OK);
+}).AllowAnonymous();
 
 app.MapRazorPages();
 app.MapControllers();

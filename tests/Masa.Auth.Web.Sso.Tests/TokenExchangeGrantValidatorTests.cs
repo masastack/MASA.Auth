@@ -7,6 +7,7 @@ using IdentityModel;
 using IdentityServer4.Models;
 using IdentityServer4.Validation;
 using Masa.Auth.Web.Sso.Infrastructure.Oidc;
+using Masa.Auth.Web.Sso.Infrastructure.OnlineUser;
 using Masa.Auth.Web.Sso.Infrastructure.Validations;
 using Masa.BuildingBlocks.StackSdks.Auth;
 using Masa.BuildingBlocks.StackSdks.Auth.Service;
@@ -435,7 +436,13 @@ public class TokenExchangeGrantValidatorTests
             BuildAuthClient(),
             BuildTokenValidator(),
             PermissionClient,
-            NullLogger<TokenExchangeGrantValidator>.Instance);
+            NullLogger<TokenExchangeGrantValidator>.Instance,
+            new Masa.Auth.Web.Sso.Infrastructure.Agents.AgentOBOExchangeSupport(
+                BuildTokenValidator(),
+                new NoopKickWatermarkReader(),
+                new NoopAgentCatalog(),
+                new TestResourceStore(new IdentityServer4.Models.Resources()),
+                NullLogger<Masa.Auth.Web.Sso.Infrastructure.Agents.AgentOBOExchangeSupport>.Instance));
 
         public Harness()
         {
@@ -622,4 +629,11 @@ public class TokenExchangeGrantValidatorTests
             throw new Xunit.Sdk.XunitException($"Unexpected call to {targetMethod?.Name}");
         }
     }
+}
+
+sealed class NoopKickWatermarkReader : IKickWatermarkReader
+{
+    public Task<long?> GetKickedAtMsAsync(string? sid, string? sub) => Task.FromResult<long?>(null);
+
+    public Task<bool> IsClientRevokedAsync(string sub, string sid, string clientId) => Task.FromResult(false);
 }

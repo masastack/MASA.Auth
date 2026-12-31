@@ -382,8 +382,27 @@ public class KickWatermarkTests
     }
 
     static UserProfileService NewService(IKickWatermarkReader reader)
-        // IsActiveAsync 不用 IAuthClient / HttpContext
-        => new(null!, new HttpContextAccessor(), reader, NullLogger<UserProfileService>.Instance);
+        // IsActiveAsync 对人类主体不用 IAuthClient / HttpContext；IConnectionMultiplexer 仅在令牌带 agent_id 时才读
+        => new(null!, new HttpContextAccessor(), reader, NullLogger<UserProfileService>.Instance,
+            DispatchProxy.Create<IConnectionMultiplexer, NoopMuxProxy>(), new StubMcpResourceCatalog());
+
+    class NoopMuxProxy : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod == null) return null;
+            if (targetMethod.ReturnType == typeof(Task)) return Task.CompletedTask;
+            if (targetMethod.ReturnType.IsGenericType && targetMethod.ReturnType.GetGenericTypeDefinition() == typeof(Task<>))
+            {
+                var t = targetMethod.ReturnType.GetGenericArguments()[0];
+                var val = t.IsValueType || t.IsInterface ? Activator.CreateInstance(t) : null;
+                return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(t).Invoke(null, new[] { val });
+            }
+            if (targetMethod.ReturnType.IsInterface)
+                return DispatchProxy.Create(targetMethod.ReturnType, typeof(NoopMuxProxy));
+            return null;
+        }
+    }
 
     static IsActiveContext Context(string caller, string? sub = "user-1", string? sid = null, long? authTime = 1_000)
     {

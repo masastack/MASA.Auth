@@ -167,7 +167,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
 
     async Task<Dictionary<string, object>> ValidateAsync(ValidatedTokenRequest request, PersistedGrantDbContext? context = null)
     {
-        var validator = new CustomTokenRequestValidator(
+        var validator = CreateValidator(
             context ?? _context, NullLogger<CustomTokenRequestValidator>.Instance, new ActiveSessions());
         var validationContext = new CustomTokenRequestValidationContext
         {
@@ -192,7 +192,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     {
         // 水位线读失败（Redis 宕机 / 超时）不能让全体续期变成 500 / invalid_grant：按未被踢处理，
         // 已被删掉的 refresh 行仍会由 IS4 自身判 invalid_grant 兜底
-        var validator = new CustomTokenRequestValidator(
+        var validator = CreateValidator(
             _context, NullLogger<CustomTokenRequestValidator>.Instance, new ThrowingReader());
         var validationContext = new CustomTokenRequestValidationContext
         {
@@ -208,7 +208,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     public async Task RotationAlreadyValidatedBeforeKick_LateReplacementCannotRefresh_AndFreshLoginCan()
     {
         var state = new ActiveSessions();
-        var validator = new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
+        var validator = CreateValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
         async Task<bool> Allowed(ValidatedTokenRequest request)
         {
             var ctx = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
@@ -242,7 +242,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     public async Task SubjectWatermark_RejectsOnlyLoginsThatPredateIt(string grantType, long authTime, bool rejected)
     {
         var state = new ActiveSessions { SubjectKickedAtMs = 200_999 };
-        var validator = new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
+        var validator = CreateValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
         var request = grantType == "refresh_token"
             ? RefreshRequest("subject", "web", "browser-sid", authTime: authTime)
             : LoginRequest("authorization_code", "subject", "web", "browser-sid", authTime: authTime);
@@ -258,7 +258,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     public async Task SubjectWatermark_DoesNotRejectAnotherUser_AndNeedsNoSid()
     {
         var state = new ActiveSessions { SubjectKickedAtMs = 200_000 };
-        var validator = new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
+        var validator = CreateValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, state);
         async Task<bool> Rejected(ValidatedTokenRequest request)
         {
             var context = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
@@ -276,7 +276,7 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     {
         var request = RefreshRequest("subject", "web", "revoked-sid");
         var context = new CustomTokenRequestValidationContext { Result = new TokenRequestValidationResult(request) };
-        await new CustomTokenRequestValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, new ActiveSessions()).ValidateAsync(context);
+        await CreateValidator(_context, NullLogger<CustomTokenRequestValidator>.Instance, new ActiveSessions()).ValidateAsync(context);
         Assert.True(context.Result.IsError);
         Assert.Equal("invalid_grant", context.Result.Error);
     }
@@ -524,5 +524,40 @@ public class CustomTokenRequestValidatorGrantCleanupTests : IDisposable
     {
         _context.Dispose();
         _connection.Dispose();
+    }
+
+    static CustomTokenRequestValidator CreateValidator(
+        PersistedGrantDbContext ctx,
+        Microsoft.Extensions.Logging.ILogger<CustomTokenRequestValidator> logger,
+        Masa.Auth.Web.Sso.Infrastructure.OnlineUser.IKickWatermarkReader kickReader)
+    {
+        var httpAccessor = new Microsoft.AspNetCore.Http.HttpContextAccessor { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() };
+        return new CustomTokenRequestValidator(ctx, logger, kickReader,
+            new NullAgentCatalog(), new EmptyResourceStore(), httpAccessor, new EmptyMcpCatalog());
+    }
+
+    sealed class EmptyMcpCatalog : Masa.Auth.Web.Sso.Infrastructure.Mcp.IMcpResourceCatalog
+    {
+        public Task<IReadOnlySet<string>> GetScopeNamesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlySet<string>>(new HashSet<string>());
+    }
+
+    sealed class NullAgentCatalog : Masa.Auth.Web.Sso.Infrastructure.Agents.IAgentCatalogClient
+    {
+        public Task<Masa.Auth.Contracts.Admin.Agents.AgentCatalogEntry?> ResolveAsync(string clientId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<Masa.Auth.Contracts.Admin.Agents.AgentCatalogEntry?>(null);
+    }
+
+    sealed class EmptyResourceStore : IdentityServer4.Stores.IResourceStore
+    {
+        public Task<IEnumerable<IdentityServer4.Models.IdentityResource>> FindIdentityResourcesByScopeNameAsync(IEnumerable<string> scopeNames) =>
+            Task.FromResult<IEnumerable<IdentityServer4.Models.IdentityResource>>(Array.Empty<IdentityServer4.Models.IdentityResource>());
+        public Task<IEnumerable<IdentityServer4.Models.ApiScope>> FindApiScopesByNameAsync(IEnumerable<string> scopeNames) =>
+            Task.FromResult<IEnumerable<IdentityServer4.Models.ApiScope>>(Array.Empty<IdentityServer4.Models.ApiScope>());
+        public Task<IEnumerable<IdentityServer4.Models.ApiResource>> FindApiResourcesByScopeNameAsync(IEnumerable<string> scopeNames) =>
+            Task.FromResult<IEnumerable<IdentityServer4.Models.ApiResource>>(Array.Empty<IdentityServer4.Models.ApiResource>());
+        public Task<IEnumerable<IdentityServer4.Models.ApiResource>> FindApiResourcesByNameAsync(IEnumerable<string> apiResourceNames) =>
+            Task.FromResult<IEnumerable<IdentityServer4.Models.ApiResource>>(Array.Empty<IdentityServer4.Models.ApiResource>());
+        public Task<IdentityServer4.Models.Resources> GetAllResourcesAsync() => Task.FromResult(new IdentityServer4.Models.Resources());
     }
 }

@@ -130,18 +130,25 @@ public static class MixedBearerAuthenticationExtensions
 
     /// <summary>
     /// introspection 后端的 TLS 证书校验（内网/开发环境自签证书豁免，镜像 JwtBearer 的 BackchannelHttpHandler）：
-    /// 链校验通过照常放行；失败时仅放行自签证书（Subject 与 Issuer 相同）。
-    /// 其余一律拒绝：过期、主机名不匹配、CA 签发但不受信任的证书不再豁免——
-    /// 经 IP 访问但持有受信 CA 域名证书的部署请改用域名访问或自签证书。
+    /// 链校验通过照常放行；失败时仅放行仍在有效期内的自签证书（Subject 与 Issuer 相同且当前时间在 NotBefore~NotAfter 内）。
+    /// 过期/未生效或非自签的不受信任证书一律拒绝；自签证书即使主机名不匹配仍在有效期内放行（兼容内网 IP 访问自签证书）。
     /// </summary>
-    static bool AcceptIntranetCertificate(object? sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors sslPolicyErrors)
+    internal static bool AcceptIntranetCertificate(object? sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors sslPolicyErrors)
     {
         if (sslPolicyErrors == SslPolicyErrors.None)
         {
             return true;
         }
 
-        return certificate != null && certificate.Subject == certificate.Issuer;
+        if (certificate == null || !string.Equals(certificate.Subject, certificate.Issuer, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        using var owned = certificate is X509Certificate2 ? null : new X509Certificate2(certificate);
+        var cert2 = (X509Certificate2?)certificate ?? owned!;
+        var now = DateTime.Now;
+        return cert2.NotBefore <= now && now <= cert2.NotAfter;
     }
 
     public static AuthenticationBuilder AddMixedBearerAuthentication(

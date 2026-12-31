@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--纯 OAuth 2.1 / MCP 资源服务器鉴权包：零 ProjectReference、不直连 Redis、不依赖 Contracts.Admin。
+	    撤销检查走标准 RFC 7662 内省（由 SSO 统一判水位线），主体 RBAC 为可选 DI 插件（IMcpToolPermissionChecker）。-->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<GenerateDocumentationFile>True</GenerateDocumentationFile>
+	</PropertyGroup>
+
+	<PropertyGroup>
+		<NoWarn>1701;1702;1591</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<FrameworkReference Include="Microsoft.AspNetCore.App" />
+		<PackageReference Include="ModelContextProtocol.AspNetCore" />
+		<PackageReference Include="ModelContextProtocol" />
+		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+		<PackageReference Include="Duende.AspNetCore.Authentication.OAuth2Introspection" />
+		<PackageReference Include="Microsoft.Extensions.Caching.Hybrid" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="Masa.Auth.Service.Admin.Tests" />
+	</ItemGroup>
+
+</Project>

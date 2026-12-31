@@ -94,6 +94,8 @@ public class PermissionCatalogTests
         foreach (var apiCode in new[]
         {
             ElementPermissionCodes.ApiOnlineUserKick, ElementPermissionCodes.ApiOnlineUserView, ElementPermissionCodes.ApiUserImpersonate, ElementPermissionCodes.ApiTeamAdd,
+            ElementPermissionCodes.ApiAgentCreate, ElementPermissionCodes.ApiAgentUpdate,
+            ElementPermissionCodes.ApiAgentTransferOwner, ElementPermissionCodes.ApiAgentRole, ElementPermissionCodes.ApiAgentControl,
         })
         {
             var api = Assert.Single(authSpecs, spec => spec.Type == PermissionTypes.Api && spec.Code == apiCode);

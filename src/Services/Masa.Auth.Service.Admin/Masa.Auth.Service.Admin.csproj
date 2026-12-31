@@ -25,6 +25,8 @@
 		<PackageReference Include="Fare" />
 		<!--员工批量导入(ICsvImporter)与 Elasticsearch 注册(UseElasticSearch)是宿主职责,由宿主直接引用-->
 		<PackageReference Include="Magicodes.IE.Csv" />
+		<!--只读 MCP Server（管理员用户/权限诊断工具），版本集中管理-->
+		<PackageReference Include="ModelContextProtocol.AspNetCore" />
 		<PackageReference Include="Masa.Contrib.SearchEngine.AutoComplete.ElasticSearch" />
 		<PackageReference Include="Masa.Contrib.StackSdks.Middleware" />
 		<PackageReference Include="Masa.Contrib.StackSdks.Scheduler" />
@@ -52,6 +54,7 @@
 	<ItemGroup>
 		<ProjectReference Include="..\..\Contracts\Masa.Auth.Contracts.Admin\Masa.Auth.Contracts.Admin.csproj" />
 		<ProjectReference Include="..\..\Domain\Masa.Auth.Domain\Masa.Auth.Domain.csproj" />
+		<ProjectReference Include="..\..\Infrastructure\Masa.Auth.Mcp.AspNetCore\Masa.Auth.Mcp.AspNetCore.csproj" />
 		<ProjectReference Include="..\..\Infrastructure\Masa.Auth.EntityFrameworkCore.PostgreSql\Masa.Auth.EntityFrameworkCore.PostgreSql.csproj" />
 		<ProjectReference Include="..\..\Infrastructure\Masa.Auth.EntityFrameworkCore.SqlServer\Masa.Auth.EntityFrameworkCore.SqlServer.csproj" />
 		<ProjectReference Include="..\..\Infrastructure\Masa.Auth.EntityFrameworkCore\Masa.Auth.EntityFrameworkCore.csproj" />

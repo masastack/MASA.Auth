@@ -3,6 +3,7 @@
 
 global using Mapster;
 global using Masa.Auth.Contracts.Admin;
+global using Masa.Auth.Contracts.Admin.Agents;
 global using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 global using Masa.Auth.Contracts.Admin.Infrastructure.Dtos;
 global using Masa.Auth.Contracts.Admin.Infrastructure.Enums;
@@ -12,6 +13,8 @@ global using Masa.Auth.Contracts.Admin.Permissions;
 global using Masa.Auth.Contracts.Admin.Sso;
 global using Masa.Auth.Contracts.Admin.Subjects;
 global using Masa.Auth.Contracts.Admin.Webhooks;
+global using Masa.Auth.Domain.Agents.Aggregates;
+global using Masa.Auth.Domain.Agents.Repositories;
 global using Masa.Auth.Domain.DynamicRoles.Aggregates;
 global using Masa.Auth.Domain.DynamicRoles.Repositories;
 global using Masa.Auth.Domain.GlobalNavs.Aggregates;

@@ -44,6 +44,15 @@ internal static class PermissionCatalog
         var onlineUserKickApi = t.Api("OnlineUserKick", ElementPermissionCodes.ApiOnlineUserKick, order: 1);
         var onlineUserViewApi = t.Api("OnlineUserView", ElementPermissionCodes.ApiOnlineUserView, order: 2);
 
+        var agentCreateApi = t.Api("AgentCreate", ElementPermissionCodes.ApiAgentCreate, order: 1);
+        var agentUpdateApi = t.Api("AgentUpdate", ElementPermissionCodes.ApiAgentUpdate, order: 2);
+        var agentTransferOwnerApi = t.Api("AgentTransferOwner", ElementPermissionCodes.ApiAgentTransferOwner, order: 3);
+        var agentRoleApi = t.Api("AgentRole", ElementPermissionCodes.ApiAgentRole, order: 4);
+        var agentControlApi = t.Api("AgentControl", ElementPermissionCodes.ApiAgentControl, order: 5);
+
+        // MCP 只读工具的 scope 与 RBAC 权限（mcp 分组）不再写在本静态目录：
+        // 统一由 McpResourceRegistrationService 按 [McpToolScope] 声明幂等维护，与外部业务服务注册走同一条通道。
+
         return t.Build(
             t.Menu("User", "user", order: 1, url: "User", icon: "mdi-account-circle", children:
             [
@@ -82,6 +91,16 @@ internal static class PermissionCatalog
                 // 只拿到踢人 Element 的角色能调踢人接口，但读不到会话明细与登录 IP
                 t.Element("OnlineUserView", ElementPermissionCodes.OnlineUserView, order: 1, binds: onlineUserViewApi),
                 t.Element("OnlineUserKick", ElementPermissionCodes.OnlineUserKick, order: 2, binds: onlineUserKickApi),
+            ]),
+            // Agent 目录按写操作粒度授权（创建凭据 / 资料与来源白名单 / 转移 Owner / 角色 / 启停与保护方式强管控）；
+            // 列表与详情仅要求登录（[Authorize]），页面入口由本菜单权限控制，不单独维护 AgentView 查看权限
+            t.Menu("Agent", "agent", order: 11, url: "agent/index", icon: "mdi-robot-outline", ensure: true, children:
+            [
+                t.Element("AgentCreate", ElementPermissionCodes.AgentCreate, order: 1, binds: agentCreateApi),
+                t.Element("AgentUpdate", ElementPermissionCodes.AgentUpdate, order: 2, binds: agentUpdateApi),
+                t.Element("AgentTransferOwner", ElementPermissionCodes.AgentTransferOwner, order: 3, binds: agentTransferOwnerApi),
+                t.Element("AgentRole", ElementPermissionCodes.AgentRole, order: 4, binds: agentRoleApi),
+                t.Element("AgentControl", ElementPermissionCodes.AgentControl, order: 5, binds: agentControlApi),
             ]));
     }
 

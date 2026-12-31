@@ -121,6 +121,7 @@ public class ImpersonationGrantPipelineTests
             services.AddSingleton(DispatchProxy.Create<IAuthClient, StubAuthClient>());
             // UserProfileService 依赖踢人水位线读取：本文件只关心 JWT 形态，没有任何水位线
             services.AddSingleton<IKickWatermarkReader, NoKickWatermark>();
+            services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Mcp.IMcpResourceCatalog>(new StubMcpResourceCatalog());
 
             // 与 AddAuthClient 相同的 caller 接线，底层换成桩
             var callerName = Masa.Contrib.StackSdks.Auth.Constants.DEFAULT_CLIENT_NAME;
@@ -142,6 +143,8 @@ public class ImpersonationGrantPipelineTests
                 .AddProfileService<UserProfileService>()
                 .AddDeveloperSigningCredential(persistKey: false)
                 .AddExtensionGrantValidator<ImpersonationGrantValidator>();
+            services.AddSingleton<StackExchange.Redis.IConnectionMultiplexer>(TestRedis.Create());
+            services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Agents.IAgentCatalogClient>(new NoopAgentCatalog());
 
             // 与 Program.cs 一致
             services.Replace(ServiceDescriptor.Transient<ITokenCreationService, JsonClaimTokenCreationService>());

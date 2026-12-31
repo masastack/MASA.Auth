@@ -646,8 +646,16 @@ public class Is4PipelineTests
             services.AddSingleton<IMasaStackConfig>(StubMasaStackConfig.WithSsoDomain(Issuer));
             services.AddSingleton<IKickWatermarkReader>(Kick);
             // The in-memory host does not use EF consumed-row pruning.
+            services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Agents.IAgentCatalogClient>(new NoopAgentCatalog());
+            services.AddTransient<Masa.Auth.Web.Sso.Infrastructure.Agents.AgentOBOExchangeSupport>();
             services.AddTransient<ICustomTokenRequestValidator>(sp => new CustomTokenRequestValidator(null!,
-                NullLogger<CustomTokenRequestValidator>.Instance, sp.GetRequiredService<IKickWatermarkReader>()));
+                NullLogger<CustomTokenRequestValidator>.Instance, sp.GetRequiredService<IKickWatermarkReader>(),
+                sp.GetRequiredService<Masa.Auth.Web.Sso.Infrastructure.Agents.IAgentCatalogClient>(),
+                sp.GetRequiredService<IdentityServer4.Stores.IResourceStore>(),
+                sp.GetRequiredService<IHttpContextAccessor>(),
+                new StubMcpResourceCatalog()));
+
+            services.AddSingleton<Masa.Auth.Web.Sso.Infrastructure.Mcp.IMcpResourceCatalog>(new StubMcpResourceCatalog());
 
             services.AddIdentityServer(options => options.IssuerUri = Issuer)
                 .AddInMemoryIdentityResources(new IdentityResource[] { new IdentityResources.OpenId(), new IdentityResources.Profile() })
@@ -659,6 +667,7 @@ public class Is4PipelineTests
                 .AddExtensionGrantValidator<TestLoginGrantValidator>()
                 .AddExtensionGrantValidator<JwtBearerAssertionGrantValidator>()
                 .AddExtensionGrantValidator<TokenExchangeGrantValidator>();
+            services.AddSingleton<StackExchange.Redis.IConnectionMultiplexer>(TestRedis.Create());
 
             // 与 Program.cs 一致：避免 JSON claim（act）写成嵌套数组
             services.Replace(ServiceDescriptor.Transient<ITokenCreationService, JsonClaimTokenCreationService>());

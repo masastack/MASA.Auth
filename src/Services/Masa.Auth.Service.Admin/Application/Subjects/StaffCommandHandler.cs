@@ -1,5 +1,7 @@
-﻿// Copyright (c) MASA Stack All rights reserved.
+// Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
+
+using Masa.Auth.Service.Admin.Application.Agents;
 
 namespace Masa.Auth.Service.Admin.Application.Subjects;
 
@@ -412,6 +414,7 @@ public class StaffCommandHandler
                     if (isAuthUserEnabled && !isLdapUserEnabled)
                     {
                         await _userKickDomainService.KickAllBestEffortAsync(tpu.User.Id);
+                        await _eventBus.PublishAsync(new DisableAgentsOwnedByUserCommand(tpu.User.Id));
                     }
                 }
                 //else

@@ -29,6 +29,8 @@
     <!--2.6.4 传递引入 System.Drawing.Common 4.7.0（CVE-2021-24112 Critical RCE）；2.7.0 起移除该依赖，
         2.9.0 为最新稳定版且依赖最干净（无 System.Drawing、无 ImageSharp），Csv 包有 net10.0 TFM-->
     <PackageVersion Include="Magicodes.IE.Core" Version="2.9.0" />
+    <PackageVersion Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
+    <PackageVersion Include="ModelContextProtocol" Version="2.4.1" />
     <PackageVersion Include="Magicodes.IE.Csv" Version="2.9.0" />
     <PackageVersion Include="Mapster" Version="7.3.0" />
     <PackageVersion Include="Masa.Blazor" Version="1.11.9" />
@@ -70,6 +72,7 @@
     <PackageVersion Include="Masa.Utils.Extensions.Validations.FluentValidation" Version="$(MasaFrameworkPackageVersion)" />
     <PackageVersion Include="Masa.Utils.Ldap.Novell" Version="$(MasaFrameworkPackageVersion)" />
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="6.0.7" />
+    <PackageVersion Include="Microsoft.Extensions.Caching.Hybrid" Version="10.0.0" />
     <PackageVersion Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="6.0.9" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.12" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Tools" Version="10.0.9" />

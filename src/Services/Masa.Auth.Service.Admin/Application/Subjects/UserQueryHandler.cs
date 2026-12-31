@@ -96,6 +96,8 @@ public class UserQueryHandler
         condition = condition.And(query.StartTime is not null, user => user.CreationTime >= query.StartTime);
         condition = condition.And(query.EndTime is not null, user => user.CreationTime <= query.EndTime);
         condition = condition.And(query.UserId != Guid.Empty, user => user.Id == query.UserId);
+        condition = condition.And(!string.IsNullOrWhiteSpace(query.Search),
+            user => user.Account.Contains(query.Search!) || (user.Name != null && user.Name.Contains(query.Search!)) || user.DisplayName.Contains(query.Search!));
 
         var users = await _userRepository.GetPaginatedListAsync(condition, new PaginatedOptions
         {

@@ -59,13 +59,35 @@ public partial class Index
         string returnUrl,
         AuthorizationRequest request)
     {
+        var isCimd = Masa.Auth.Web.Sso.Infrastructure.Cimd.CimDClientMarker.IsDynamicCimd(request.Client);
+        var clientIdUri = Uri.TryCreate(request.Client.ClientId, UriKind.Absolute, out var cidUri) ? cidUri : null;
+        var redirectUriObj = Uri.TryCreate(request.RedirectUri, UriKind.Absolute, out var ru) ? ru : null;
+        var isLoopback = redirectUriObj != null
+                         && (redirectUriObj.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                             || redirectUriObj.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase));
+
         var vm = new ViewModel
         {
             ClientName = request.Client.ClientName ?? request.Client.ClientId,
             ClientUrl = request.Client.ClientUri,
             ClientLogoUrl = request.Client.LogoUri,
-            AllowRememberConsent = request.Client.AllowRememberConsent
+            AllowRememberConsent = request.Client.AllowRememberConsent,
+            ClientIdUrl = request.Client.ClientId,
+            ClientIdHostname = clientIdUri?.Host,
+            RedirectUri = request.RedirectUri,
+            RedirectUriHostname = redirectUriObj?.Host ?? request.RedirectUri,
+            IsUnregisteredCimd = isCimd,
+            IsLoopbackRedirect = isLoopback
         };
+
+        if (isCimd)
+        {
+            // CIMD 客户端由对方托管元数据：不渲染远程 logo 与外链按钮；
+            // 复选框不渲染但 RememberConsent 仍会随提交带上，必须置 false
+            vm.ClientLogoUrl = null;
+            vm.ClientUrl = null;
+            vm.RememberConsent = false;
+        }
 
         vm.IdentityScopes = request.ValidatedResources.Resources.IdentityResources
             .Select(x => CreateScopeViewModel(x, vm.ScopesConsented.Contains(x.Name) == true))

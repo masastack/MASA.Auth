@@ -1,19 +1,28 @@
 // Copyright (c) MASA Stack All rights reserved.
 // Licensed under the Apache License. See LICENSE.txt in the project root for license information.
 
+using System.Reflection;
 using System.Text.RegularExpressions;
 using Masa.Auth.Contracts.Admin.Infrastructure.Constants;
 using Masa.Auth.Domain.Permissions.Aggregates;
+using Masa.Auth.Domain.Permissions.Repositories;
+using Masa.Auth.Domain.Subjects.Events;
 using Masa.Auth.EntityFrameworkCore;
+using Masa.Auth.Service.Admin.Application.Permissions;
+using Masa.Auth.Service.Admin.Application.Permissions.Queries;
+using Masa.Auth.Service.Admin.Domain.Subjects.Services;
 using Masa.Auth.Service.Admin.Infrastructure.Authorization;
 using Masa.Auth.Service.Admin.Infrastructure.Extensions;
 using Masa.Auth.Service.Admin.Infrastructure.Seeding;
 using Masa.Auth.Service.Admin.Services;
+using Masa.BuildingBlocks.Caching;
+using Masa.BuildingBlocks.Dispatcher.Events;
 using Masa.BuildingBlocks.StackSdks.Auth.Contracts.Enum;
 using Masa.Contrib.StackSdks.Config;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Masa.Auth.Service.Admin.Tests;
@@ -304,11 +313,13 @@ public class PermissionSeederTests
 
         var result = await PermissionSeeder.EnsureAsync(db.Context, OnlySystem(MasaStackProject.Auth), logger);
 
-        // 在线用户菜单 + 查看/踢人 Element + 查看/踢人 Api + 模拟登录 Element + 模拟登录 Api
-        Assert.Equal(7, result.PermissionsAdded);
-        Assert.Equal(3, result.RelationsAdded);
+        // 在线用户菜单 + 查看/踢人 Element + 查看/踢人 Api + 模拟登录 Element + 模拟登录 Api = 7；
+        // Agent 模块（ensure 菜单 + 5 个写管控绑定 Element + 5 个 Api，读接口不单独设权限）= 11；
+        // 合计 18 行新增权限、8 条 Element→Api 绑定（MCP 权限改由 McpResourceRegistrationService 注册，不在静态目录里）
+        Assert.Equal(18, result.PermissionsAdded);
+        Assert.Equal(8, result.RelationsAdded);
         var all = await AllPermissionsAsync(db.Context);
-        Assert.Equal(2 + 7, all.Count);
+        Assert.Equal(2 + 18, all.Count);
 
         var menu = AuthRow(all, "onlineUser");
         Assert.Equal(PermissionTypes.Menu, menu.Type);
@@ -332,6 +343,10 @@ public class PermissionSeederTests
         Assert.Equal(userMenu.Id, impersonateElement.ParentId);
         var impersonateApi = AuthRow(all, ElementPermissionCodes.ApiUserImpersonate);
         Assert.True(await IsBoundAsync(db.Context, impersonateElement.Id, impersonateApi.Id));
+
+        // MCP 工具权限不再由静态 PermissionCatalog 播种，而由 McpResourceRegistrationService 幂等注册
+        // （McpResourceRegistrationServiceTests 单独验证其权限树与绑定结构）；静态播种本身不应夹带 mcp 分组
+        Assert.DoesNotContain(all, p => p.Code == "mcp" && p.Type == PermissionTypes.Menu);
 
         // 只补代码依赖的行：首次播种的菜单（role、org……）管理员可能删过，不还原
         Assert.DoesNotContain(all, p => p.Code == "role");
@@ -473,6 +488,69 @@ public class PermissionSeederTests
 
         Assert.Equal(2, probe.Saves);
         Assert.Equal(0, await db.Context.Set<Permission>().CountAsync());
+    }
+
+    [Fact]
+    public async Task AppMenuList_SkipsEmptyUrlElementOnlyGroupingMenu_ButKeepsPageMenusAndMenuGroups()
+    {
+        using var db = new SqliteAuthDb();
+        await PermissionSeeder.EnsureAsync(db.Context, OnlySystem(MasaStackProject.Auth));
+
+        // 自建一个“无 Url、只挂 Element 的纯授权分组菜单”（与 MCP 注册服务建出的分组同构），不依赖静态 PermissionCatalog
+        var groupMenu = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, WebIdOf(MasaStackProject.Auth),
+            "纯授权分组", "mcp", "", "", 99, PermissionTypes.Menu);
+        var groupChild = new Permission(Guid.NewGuid(), MasaStackProject.Auth.Name, WebIdOf(MasaStackProject.Auth),
+            "分组子项", "mcp.child", "", "", 1, PermissionTypes.Element);
+        groupChild.SetParent(groupMenu.Id);
+        db.Context.Set<Permission>().AddRange(groupMenu, groupChild);
+        await db.Context.SaveChangesAsync();
+        db.Context.ChangeTracker.Clear();
+
+        var all = await AllPermissionsAsync(db.Context);
+        var mcpMenu = AuthRow(all, "mcp");
+        var userMenu = AuthRow(all, "user");
+        var rolePermissionMenu = AuthRow(all, "RolePermission");
+        var roleMenu = AuthRow(all, "role");
+
+        // 模拟角色在授权树同时勾选了分组菜单及其子项
+        var grantedIds = new List<Guid> { mcpMenu.Id, userMenu.Id, rolePermissionMenu.Id, roleMenu.Id };
+        grantedIds.AddRange(all.Where(p => p.ParentId == mcpMenu.Id).Select(p => p.Id));
+
+        var eventBus = StubProxy.Create<Masa.BuildingBlocks.Ddd.Domain.Events.IDomainEventBus>((method, args) =>
+        {
+            if (method.Name == "PublishAsync" && args is { Length: > 0 } && args[0] is QueryUserPermissionDomainEvent evt)
+            {
+                evt.Permissions = grantedIds;
+                return (true, Task.CompletedTask);
+            }
+            return (false, null);
+        });
+        var userDomainService = new UserDomainService(
+            null!, null!, NullLogger<UserDomainService>.Instance, null!, null!, null!, db.Context, null!, null!, null!);
+        // DomainService.EventBus 是只读属性（DomainService 内部事件总线字段），测试直接写入其实例字段
+        FieldInfo? eventBusField = null;
+        for (var type = typeof(UserDomainService); type != null && eventBusField == null; type = type.BaseType)
+        {
+            eventBusField = type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+                .FirstOrDefault(f => typeof(IEventBus).IsAssignableFrom(f.FieldType));
+        }
+        Assert.NotNull(eventBusField);
+        eventBusField!.SetValue(userDomainService, eventBus);
+
+        // 缓存桩默认返回空集合，触发仓储回源分支（QueryHandler 在映射后还会按 AppId/Type/Enabled/userPermissionIds 再过滤一次）
+        var permissionRepository = StubProxy.Create<IPermissionRepository>((method, _) =>
+            method.Name == "GetListAsync" ? (true, Task.FromResult<IEnumerable<Permission>>(all)) : (false, null));
+        var handler = new QueryHandler(
+            null!, permissionRepository, db.Context, userDomainService,
+            StubProxy.Create<IDistributedCacheClient>(), eventBus, NullLogger<QueryHandler>.Instance, null!, null!);
+
+        var query = new AppMenuListQuery(WebIdOf(MasaStackProject.Auth), Guid.NewGuid());
+        await handler.AppMenuListQueryAsync(query);
+
+        Assert.DoesNotContain(query.Result, m => m.Code == "mcp");
+        Assert.Contains(query.Result, m => m.Code == "user");
+        var rolePermissionGroup = Assert.Single(query.Result, m => m.Code == "RolePermission");
+        Assert.Contains(rolePermissionGroup.Children, m => m.Code == "role");
     }
 
     /// <summary>
